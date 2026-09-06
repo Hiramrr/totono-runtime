@@ -1,0 +1,33 @@
+# Allowlist: this directory is also the user's game installation.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Package.swift
+!/CMakeLists.txt
+!/totono-tool
+!/requirements.txt
+!/src/
+!/tools/
+!/tests/
+!/docs/
+!/third_party/
+# Never version original or derived game content, even inside source folders.
+**/*.npk
+**/*.npa
+**/*.exe
+**/*.dll
+**/*.nut
+**/*.nss
+**/*.nsb
+**/*.png
+**/*.jpg
+**/*.ogg
+**/*.wmv
+**/*.otf
+**/*.ttf
+**/*.cso
+**/*.sav
+**/*.log
+**/__pycache__/
+**/.DS_Store

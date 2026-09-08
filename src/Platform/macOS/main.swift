@@ -9,7 +9,7 @@ func json(_ value: Any) throws {
 func cli(_ args: [String]) throws -> Bool {
     guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
     if command == "--help" {
-        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
+        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
     }
     guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
     let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -42,6 +42,9 @@ func cli(_ args: [String]) throws -> Bool {
         guard checked > 0 else { throw PortError("No resources match the verification filter") }
         try json(["checked": checked, "passed": checked - errors.count, "errors": errors])
         if !errors.isEmpty { throw PortError("Resource verification failed: \(errors.count) of \(checked)") }
+    case "disassemble":
+        guard args.count == 3 else { throw PortError("disassemble requires a virtual script path") }
+        print(try NutScript(game.read(args[2])).disassembly())
     case "read":
         guard args.count == 3 else { throw PortError("read requires a virtual path") }
         FileHandle.standardOutput.write(try game.read(args[2]))
@@ -50,16 +53,16 @@ func cli(_ args: [String]) throws -> Bool {
         let script = try NutScript(game.read(path)); try script.probe(execute: command == "--boot", files: command == "--boot" ? game : nil)
         print("Squirrel 2.2.5 ARM64: \(command == "--boot" ? "executed" : "loaded") \(path)")
     case "scripts":
-        var ops: [String: Int] = [:], calls: [String: Int] = [:], errors: [[String: String]] = [], source: [String] = [], binary = 0, trailers = 0
+        var ops: [String: Int] = [:], calls: [String: Int] = [:], errors: [[String: String]] = [], source: [String] = [], binary = 0, trailers = 0, constants = 0
         for path in game.files.keys.sorted() where path.hasSuffix(".nut") {
             do {
                 let script = try NutScript(game.read(path))
                 if script.isSource { try script.probe(); source.append(path) } else { binary += 1 }
-                if script.trailerBytes > 0 { trailers += 1 }
+                if script.trailerBytes > 0 { trailers += 1 }; constants += script.constantCount
                 ops.merge(script.opcodes, uniquingKeysWith: +); calls.merge(script.staticCalls, uniquingKeysWith: +)
             } catch { errors.append(["script": path, "error": String(describing: error)]) }
         }
-        try json(["binaryScripts": binary, "sourceScripts": source, "scriptsWithSCRPTrailer": trailers, "vmOpcodes": ops, "staticMethodLookups": calls, "errors": errors, "note": "PREPCALLK names include script methods and native APIs. Source files are compiled with Squirrel 2.2.5 and included in counts. Runtime support is not implied by parsing."])
+        try json(["binaryScripts": binary, "sourceScripts": source, "scriptsWithSCRPTrailer": trailers, "serializedConstants": constants, "vmOpcodes": ops, "staticMethodLookups": calls, "errors": errors, "note": "PREPCALLK names include script methods and native APIs. Source files are compiled with Squirrel 2.2.5 and included in counts. Runtime support is not implied by parsing."])
         if !errors.isEmpty { throw PortError("Script scan incomplete: \(errors.count) errors") }
     default: throw PortError("Unknown option: \(command)")
     }

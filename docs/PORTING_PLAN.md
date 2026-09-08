@@ -35,7 +35,7 @@ Los logs completos permanecen en `.local/`, fuera de Git. No se ejecutó ni desc
 
 NPK3 tiene cabecera de 32 bytes, IV de 16 bytes, cantidad de entradas y longitud del índice cifrado. AES-256-CBC con padding PKCS7 protege índice y segmentos independientes. Cada entrada tiene ruta UTF-8, tamaño, SHA-256 y segmentos con offset de 64 bits, tamaño cifrado, tamaño comprimido y tamaño descomprimido. Zstandard comprime los segmentos cuando el tamaño almacenado es menor. Leer bajo demanda, validar límites y hash, sin extracción masiva.
 
-SCRP contiene bytecode Squirrel, con tag FAFA y cabecera SQIR. El perfil observado usa enteros serializados de 32 bits. No confundir ancho de datos con arquitectura del ejecutable macOS. Hay tablas de literales, funciones, instrucciones, líneas y un bloque adicional que requiere estudio. La carga de main.nut se confirmó con Squirrel 2.2.5 ARM64 después de ampliar campos serializados a 64 bits. `0x3D` y la semántica de enteros Mware siguen pendientes. El bloque SCRP posterior al bytecode se conserva en el original y se cuenta, pero todavía no se interpreta.
+SCRP contiene bytecode Squirrel, con tag FAFA y cabecera SQIR. El perfil observado usa enteros serializados de 32 bits. No confundir ancho de datos con arquitectura del ejecutable macOS. Hay tablas de literales, funciones, instrucciones, líneas y un bloque adicional que requiere estudio. La carga de main.nut se confirmó con Squirrel 2.2.5 ARM64 después de ampliar campos serializados a 64 bits. `0x3D` y la semántica de enteros Mware siguen pendientes. El bloque SCRP posterior al bytecode contiene constantes y ya se interpreta. La continuación del 8 de septiembre describe el formato y la comprobación.
 
 Configuración local: 1024×576, UTF8, sonido XAudio2 y guardado en `<APPDATA>/Nitroplus/totono/1.00`. No se han encontrado saves dentro de esta instalación. No se han inspeccionado carpetas personales ajenas al proyecto.
 
@@ -89,9 +89,9 @@ No se descargan recursos del juego. Todo recurso analizado procede de esta insta
 
 La aplicación `dist/YOU and ME and HER.app` contiene un ejecutable ARM64 nativo. Lee paquetes sin extracción masiva, carga `main.nut` en Squirrel y muestra un recurso de interfaz verificado del parche mediante AppKit. La imagen es una previsualización de diagnóstico. No se ha alcanzado el Milestone 1.
 
-La prueba de arranque ejecuta `main.nut`, importa N2Framework y llega a `CApp.nut`. Falla en `SQApp`, línea 21 del constructor, invocado desde la línea 677. La pila también señala N2Framework.init, línea 34, y main.nut, línea 73. Este resultado sustituye el bloqueo anterior en Import. No se registran clases vacías ni retornos falsos para avanzar.
+La prueba de la etapa anterior ejecutó `main.nut`, importó N2Framework y llegó a `CApp.nut`. Falla en `SQApp`, línea 21 del constructor, invocado desde la línea 677. La pila también señala N2Framework.init, línea 34, y main.nut, línea 73. Este resultado sustituye el bloqueo anterior en Import. No se registran clases vacías ni retornos falsos para avanzar.
 
-Siguiente cambio: estudiar los métodos que CApp usa sobre SQApp y su ciclo de actualización antes de implementar esa clase. La carga de Import en tabla raíz es el caso observado y probado; no cubre aún imports con otro entorno ni caché de módulos.
+El estudio posterior de CApp y el registro inicial de fuentes se completaron en la continuación descrita abajo. La carga de Import en tabla raíz es el caso observado y probado; no cubre aún imports con otro entorno ni caché de módulos.
 
 Audio: muestras de sound.npk y voice.npk identificadas como Vorbis. Video: los 14 WMV usan WMV3 y WMAv2. No se ha probado AVFoundation ni integrado reproducción. FFmpeg ARM64 es un candidato para esos codecs, no una dependencia ya resuelta.
 
@@ -106,3 +106,19 @@ El lector conserva el rechazo SHA-256. La ventana muestra el aviso y usa un recu
 Validación final: 20 tests sintéticos aprobados, build Release sin warnings, firma ad hoc verificada, `file` confirma Mach-O arm64 y `otool -L` sólo muestra bibliotecas del sistema macOS. Zstandard y Squirrel están enlazados estáticamente. Se probó la selección de carpeta, la visualización de un recurso con hash válido, el botón de arranque, el panel desplazable con la pila de error y el cierre de la aplicación. El proceso terminó al cerrar.
 
 Milestone 1 no alcanzado: no hay ejecución de diálogos ni clic para avanzar la historia. Milestones 2 y 3 tampoco están alcanzados. La base nativa y los diagnósticos son reproducibles; los bloqueos concretos son SQApp, opcode 0x3D, discrepancia de gráficos y los subsistemas aún no implementados.
+
+## Continuación del 8 de septiembre de 2026
+
+El arranque supera ahora el constructor completo de CApp y llega a CScene.nut, línea 14, donde falta SQScene. La pila incluye CScene.nut, línea 819, N2Framework.init, línea 35, y main.nut, línea 73. El Milestone 1 sigue pendiente.
+
+El diagnóstico `disassemble GAME VIRTUAL_PATH` muestra las instrucciones originales, sus operandos, líneas y offsets. Se estudió el flujo de CApp, CFont, N2Framework, ConstantValue y CScene. Los listados quedan en `.local/`, fuera de Git.
+
+Tras implementar el constructor de SQApp apareció un fallo en DEFAULT_FONT_NAME. El valor estaba en el bloque SCRP ignorado por el lector anterior. Su estructura observada es un contador UInt32 seguido de entradas con longitud UInt16 del nombre, nombre UTF-8 terminado en cero, tipo Squirrel UInt32 y valor. Los valores observados son Int32, Float32 o cadenas con longitud UInt32 y terminador cero. Las longitudes incluyen el terminador. Se rechazan truncamientos, nombres duplicados, tipos desconocidos y bytes sobrantes.
+
+Se encontraron 546 constantes en los 1,459 scripts efectivos. Los nombres y valores permanecen en los paquetes originales. El lector genera en memoria una closure inicializadora con cadenas escapadas byte a byte y la ejecuta en la tabla raíz antes de la closure del recurso, también en Import. Esta ubicación y orden permiten el arranque observado; no demuestran aún equivalencia del alcance de constantes ni de imports con otro entorno. El listado de opcodes conserva sólo las instrucciones del juego.
+
+SQApp tiene una instancia con registro propio de fuentes y libera los objetos Core Text al destruirla. loadSystemFont admite el perfil observado de inicio, tamaño positivo, peso 400, charset 10, escritura horizontal y antialias activado. Registra texto y ruby con HiraginoSans-W3 como sustituto explícito de la fuente Windows. Se rechazan otros perfiles. La sustitución no reproduce las métricas de MS PGothic y aún no existe renderizado de diálogo que consuma ese registro.
+
+CApp.update consulta getFrameSpeed y gestiona el cierre mediante el gestor de scripts. CScene necesita SQScene y tres SQAction1D para escalas temporales. El siguiente trabajo requiere definir actualización por frame, propiedad de escenas y acciones antes de conectar esas clases con AppKit. No basta con registrar constructores vacíos.
+
+Validación de esta continuación: 24 tests sintéticos aprobados, inventario completo de scripts sin errores, build Release ARM64 sin warnings y firma ad hoc verificada. El ejecutable enlaza sólo bibliotecas del sistema, ahora también Core Text. Los logs están en `.local/tests-continuation.log`, `.local/build-continuation.log`, `.local/scripts-with-constants.json` y `.local/boot-with-constants.log`. La prueba de arranque termina con código 1 ante SQScene, como corresponde a una API pendiente. No se modificaron los recursos originales ni se relajó SHA-256. La discrepancia WebP sigue pendiente.

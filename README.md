@@ -2,7 +2,7 @@
 
 Runtime nativo en desarrollo para usar una instalación local de YOU and ME and HER. Esta versión lee NPK3, analiza NUT/SCRP, carga Squirrel y abre una ventana de diagnóstico con un recurso gráfico del juego. **Todavía no permite jugar.**
 
-La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque llega hasta `CApp.nut` y se detiene porque falta la clase nativa `SQApp`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
+La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque supera `CApp.nut`, registra las fuentes de inicio y se detiene en `CScene.nut` porque falta `SQScene`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
 
 ## Compilar y abrir
 
@@ -30,6 +30,7 @@ La aplicación lee los recursos locales sin copiarlos. La imagen es una previsua
 ./totono-tool list "/ruta/al/juego" media/cg/bg/
 ./totono-tool verify "/ruta/al/juego" > .local/verify-game.json
 ./totono-tool scripts "/ruta/al/juego" > .local/script-report.json
+./totono-tool disassemble "/ruta/al/juego" media/script/framework/app/capp.nut > .local/capp-disassembly.txt
 ./totono-tool --probe-script "/ruta/al/juego"
 ./totono-tool --boot "/ruta/al/juego"
 ./totono-tool --validate-game "/ruta/al/juego"
@@ -47,7 +48,9 @@ La aplicación lee los recursos locales sin copiarlos. La imagen es una previsua
 - Rutas relativas con separadores Windows y comparación sin distinguir mayúsculas. Se rechazan rutas absolutas, `..` y nombres duplicados dentro de un paquete.
 - Prioridad de `patch/*.npk` sobre archivos base. Orden alfabético entre parches, pendiente de confirmar en instalaciones con varios parches.
 - Squirrel 2.2.5 ARM64, closures, variables, ramas, generadores, excepciones y carga de scripts importados. Los tests cubren casos sintéticos, no equivalencia completa del motor.
-- Falta implementar el opcode Mware `0x3D`, la clase `SQApp` y las demás APIs nativas que aparezcan durante el arranque.
+- Lectura de las 546 constantes SCRP encontradas en los scripts, con enteros, floats y cadenas UTF-8. Se instalan en la tabla raíz antes de ejecutar cada closure.
+- `SQApp` implementa el constructor y el registro de fuentes del arranque con Core Text. Usa Hiragino Sans como sustituto explícito de MS PGothic. No reproduce sus métricas ni renderiza diálogos todavía.
+- Falta implementar el opcode Mware `0x3D`, `SQScene`, las acciones temporizadas y los demás métodos de `SQApp`.
 - Audio, video, saves y menús aún no están implementados. Se confirmaron Ogg Vorbis y videos WMV3 con audio WMAv2.
 - Recursos de hasta 256 MiB en memoria por lectura. No hay streaming multimedia todavía.
 - La VM usa enteros de 64 bits; queda estudiar desbordamientos y conversiones que el juego espere de 32 bits.
@@ -58,8 +61,10 @@ El [plan](docs/PORTING_PLAN.md), las [dependencias](docs/DEPENDENCIES.md) y la [
 
 ## Resultado de las pruebas locales
 
-20 tests sintéticos pasan. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
+24 tests sintéticos pasan. El inventario de 1,459 scripts termina sin errores e incluye 546 constantes SCRP. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
 
-Para avanzar hacia la escena inicial hace falta resolver tanto la capa SQApp como esta discrepancia de los gráficos. Una copia intacta del paquete de la instalación legítima permitiría distinguir el contenido original del transformado. No se descargan recursos del juego.
+Para avanzar hacia la escena inicial hace falta implementar escenas y temporización, además de resolver esta discrepancia de los gráficos. Una copia intacta del paquete de la instalación legítima permitiría distinguir el contenido original del transformado. No se descargan recursos del juego.
 
 `./tools/check-local.sh GAME` repite tests, build, inventario, análisis de scripts, lectura de recursos y arranque. Devuelve error mientras haya recursos rechazados o APIs pendientes. Los informes permanecen en `.local/`.
+
+`disassemble` muestra funciones, líneas, offsets, operandos y cadenas usadas por LOAD, DLOAD, GETK y PREPCALLK. No reconstruye código fuente. Su salida puede contener texto del juego y debe guardarse en `.local/`.

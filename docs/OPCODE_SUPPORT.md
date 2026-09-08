@@ -70,7 +70,8 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `Import` | Parcial. Una ruta, ejecución en tabla raíz. Sin caché ni variantes de entorno. |
 | `GetScreenWidth` | Lee SCREEN_WIDTH de setting.ini. |
 | `GetScreenHeight` | Lee SCREEN_HEIGHT de setting.ini. |
-| `SQApp` | No implementada. Bloqueo actual del arranque. |
+| `SQApp` | Constructor y `loadSystemFont` del arranque mediante Core Text. Otros métodos pendientes. |
+| `SQScene` | No implementada. Bloqueo actual en CScene.nut, línea 14. |
 | `Print` | Sin ejecución de diálogos. |
 | `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
 | `MusicStart` | No implementada. |
@@ -81,3 +82,5 @@ La VM reconoce 61 valores del Squirrel original. La instalación utiliza los val
 El informe local contiene 2017 nombres distintos en PREPCALLK. No se incluyen los nombres completos aquí para evitar información narrativa innecesaria. Se generan con `./totono-tool scripts GAME`. Las llamadas PREPCALL dinámicas requieren ejecución o análisis adicional.
 
 Los tests cubren parsing, fuente compilada, importación, variables, ramas, closures, generadores, excepciones y fallos explícitos. No existe todavía un test de equivalencia por cada opcode ni por cada método del juego.
+
+El lector valida también los dos índices de literales de DLOAD. Los 546 valores del bloque de constantes SCRP se leen por separado y no alteran los conteos de opcodes originales.

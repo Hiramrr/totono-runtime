@@ -87,6 +87,30 @@ final class ArchiveTests: XCTestCase {
         """.utf8)).probe(execute: true, files: files)
         XCTAssertThrowsError(try files.read("../setting.ini"))
     }
+    func testSCRPConstantsImportOriginalValuesAndRejectMalformedTrailers() throws {
+        var data = Data(nutFixture().dropLast(4))
+        let start = data.count
+        data.appendLE(UInt32(3))
+        func name(_ text: String) { data.appendLE(UInt16(text.utf8.count + 1)); data.append(contentsOf: text.utf8); data.append(0) }
+        name("FixtureNumber"); data.appendLE(UInt32(0x05000002)); data.appendLE(Int32(-123))
+        name("FixtureFloat"); data.appendLE(UInt32(0x05000004)); data.appendLE(Float(1.25).bitPattern)
+        name("FixtureText"); data.appendLE(UInt32(0x08000010))
+        let text = "á日本\\\"\n"
+        data.appendLE(UInt32(text.utf8.count + 1)); data.append(contentsOf: text.utf8); data.append(0)
+        XCTAssertEqual(try NutScript(data).constantCount, 3)
+        try npkFixture([("constants.nut", data), ("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8))]).write(to: folder.appendingPathComponent("base.npk"))
+        try NutScript(Data("""
+        Import("constants.nut");
+        if (FixtureNumber != -123 || FixtureFloat != 1.25 || FixtureText != "á日本\\\\\\\"\\n") { throw "incorrect SCRP constants"; }
+        Import("constants.nut");
+        if (FixtureNumber != -123) { throw "repeat import lost constants"; }
+        """.utf8)).probe(execute: true, files: GameFiles(root: folder))
+        for end in start + 1..<data.count { XCTAssertThrowsError(try NutScript(data.prefix(end)), "truncated at \(end)") }
+        var extra = data; extra.append(0); XCTAssertThrowsError(try NutScript(extra))
+        var badType = data
+        let typeOffset = start + 4 + 2 + "FixtureNumber".utf8.count + 1
+        badType[typeOffset] = 255; XCTAssertThrowsError(try NutScript(badType))
+    }
     func testCLIWithoutFilterListsAndVerifiesAllResources() throws {
         let url = folder.appendingPathComponent("base.npk")
         try npkFixture([("a.txt", Data([1])), ("b.txt", Data([2]))], badHash: true).write(to: url)

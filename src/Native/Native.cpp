@@ -9,6 +9,63 @@
 #include <vector>
 #include <set>
 #include <cstdlib>
+#include <CoreText/CoreText.h>
+#include <map>
+#include <new>
+
+static char appTag;
+struct AppState {
+    std::map<std::string, CTFontRef> fonts;
+    ~AppState() { for (const auto &entry : fonts) CFRelease(entry.second); }
+};
+static SQInteger releaseApp(SQUserPointer pointer, SQInteger) { delete static_cast<AppState *>(pointer); return 0; }
+static SQInteger appConstructor(HSQUIRRELVM vm) {
+    const SQChar *name = nullptr;
+    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getstring(vm, 2, &name)) || sq_getsize(vm, 2) != 3 || strcmp(name, "App"))
+        return sq_throwerror(vm, "SQApp supports only the observed App instance name");
+    SQUserPointer existing = nullptr;
+    if (SQ_FAILED(sq_getinstanceup(vm, 1, &existing, &appTag)) || existing)
+        return sq_throwerror(vm, "Invalid or already initialized SQApp instance");
+    auto *app = new (std::nothrow) AppState;
+    if (!app) return sq_throwerror(vm, "SQApp allocation failed");
+    sq_setinstanceup(vm, 1, app); sq_setreleasehook(vm, 1, releaseApp);
+    return 0;
+}
+static SQInteger loadSystemFont(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    const SQChar *alias = nullptr, *face = nullptr;
+    SQInteger size, weight, charset, vertical, noAA;
+    if (sq_gettop(vm) != 8 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer ||
+        SQ_FAILED(sq_getstring(vm, 2, &alias)) || SQ_FAILED(sq_getstring(vm, 3, &face)) ||
+        SQ_FAILED(sq_getinteger(vm, 4, &size)) || SQ_FAILED(sq_getinteger(vm, 5, &weight)) ||
+        SQ_FAILED(sq_getinteger(vm, 6, &charset)) || SQ_FAILED(sq_getinteger(vm, 7, &vertical)) ||
+        SQ_FAILED(sq_getinteger(vm, 8, &noAA)))
+        return sq_throwerror(vm, "SQApp.loadSystemFont expects alias, face and five integers");
+    if (!*alias || sq_getsize(vm, 2) > 256 || strlen(alias) != (size_t)sq_getsize(vm, 2) || size <= 0 || size > 512)
+        return sq_throwerror(vm, "Invalid font alias or size");
+    if (strlen(face) != (size_t)sq_getsize(vm, 3) || strcmp(face, "ＭＳ Ｐゴシック") || weight != 400 || charset != 10 || vertical != 0 || noAA != 0)
+        return sq_throwerror(vm, "Unsupported SQApp.loadSystemFont profile; only startup horizontal MS PGothic regular is implemented");
+    auto *app = static_cast<AppState *>(pointer);
+    if (app->fonts.size() >= 128 && !app->fonts.count(alias)) return sq_throwerror(vm, "System font limit reached");
+    // ponytail: explicit macOS substitute for the Windows startup face; exact metrics need the original font.
+    CTFontRef font = CTFontCreateWithName(CFSTR("HiraginoSans-W3"), size, nullptr);
+    if (!font) return sq_throwerror(vm, "Core Text could not create the startup font");
+    CFStringRef resolved = CTFontCopyPostScriptName(font);
+    bool matches = resolved && CFEqual(resolved, CFSTR("HiraginoSans-W3"));
+    if (resolved) CFRelease(resolved);
+    if (!matches) { CFRelease(font); return sq_throwerror(vm, "Startup substitute HiraginoSans-W3 is unavailable"); }
+    auto found = app->fonts.find(alias);
+    if (found != app->fonts.end()) { CFRelease(found->second); found->second = font; }
+    else { app->fonts.emplace(alias, font); }
+    return 0;
+}
+static void registerApp(HSQUIRRELVM vm) {
+    sq_pushroottable(vm); sq_pushstring(vm, "SQApp", -1); sq_newclass(vm, SQFalse);
+    sq_settypetag(vm, -1, &appTag);
+    sq_pushstring(vm, "constructor", -1); sq_newclosure(vm, appConstructor, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "loadSystemFont", -1); sq_newclosure(vm, loadSystemFont, 0); sq_newslot(vm, -3, SQFalse);
+    sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
+}
 
 int tn_aes(const uint8_t *data, size_t size, const uint8_t *key, const uint8_t *iv, uint8_t *out, size_t *out_size, int encrypt) {
     return CCCrypt(encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key, 32, iv, data, size, out, *out_size, out_size);
@@ -24,6 +81,16 @@ static SQInteger readClosure(SQUserPointer ptr, SQUserPointer out, SQInteger cou
     Input *in = static_cast<Input *>(ptr);
     if (count < 0 || (size_t)count > in->size - in->offset) return -1;
     memcpy(out, in->p + in->offset, count); in->offset += count; return count;
+}
+static SQRESULT loadScriptPayload(HSQUIRRELVM vm, Input &input, bool execute) {
+    SQRESULT result = sq_readclosure(vm, readClosure, &input);
+    if (SQ_SUCCEEDED(result) && input.offset < input.size) {
+        result = sq_readclosure(vm, readClosure, &input);
+        if (SQ_SUCCEEDED(result) && input.offset != input.size) return sq_throwerror(vm, "Unexpected script payload tail");
+        if (SQ_SUCCEEDED(result) && execute) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
+        if (SQ_SUCCEEDED(result)) sq_pop(vm, 1);
+    }
+    return result;
 }
 static SQInteger reportError(HSQUIRRELVM vm) {
     auto *message = &static_cast<Context *>(sq_getforeignptr(vm))->message;
@@ -51,7 +118,7 @@ static SQInteger importScript(HSQUIRRELVM vm) {
     uint8_t *bytes = context->loader(context->user, path, &size, error, sizeof(error));
     if (!bytes) { context->active.erase(path); return sq_throwerror(vm, error); }
     Input input {bytes, size, 0};
-    SQRESULT result = sq_readclosure(vm, readClosure, &input); free(bytes);
+    SQRESULT result = loadScriptPayload(vm, input, true); free(bytes);
     if (SQ_SUCCEEDED(result)) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
     context->active.erase(path);
     if (SQ_FAILED(result)) return SQ_ERROR;
@@ -83,13 +150,14 @@ int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int he
     sq_setforeignptr(vm, &context);
     sq_setcompilererrorhandler(vm, compileError);
     sq_newclosure(vm, reportError, 0); sq_seterrorhandler(vm);
+    registerApp(vm);
     if (loader) {
         sq_pushroottable(vm); sq_pushstring(vm, "Import", -1); sq_newclosure(vm, importScript, 0); sq_newslot(vm, -3, SQFalse);
         sq_pushstring(vm, "GetScreenWidth", -1); sq_newclosure(vm, screenWidth, 0); sq_newslot(vm, -3, SQFalse);
         sq_pushstring(vm, "GetScreenHeight", -1); sq_newclosure(vm, screenHeight, 0); sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
     }
     Input input {data, size, 0};
-    SQRESULT result = sq_readclosure(vm, readClosure, &input);
+    SQRESULT result = loadScriptPayload(vm, input, execute != 0);
     if (SQ_SUCCEEDED(result) && execute) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
     if (SQ_FAILED(result) && message.empty()) {
         sq_getlasterror(vm); const SQChar *detail = nullptr;

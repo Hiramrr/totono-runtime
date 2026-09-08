@@ -23,6 +23,7 @@ public final class NutScript {
     public private(set) var functions: [ScriptFunction] = []
     public private(set) var nativeClosure = Data()
     public private(set) var trailerBytes = 0
+    public private(set) var constantCount = 0
     public let original: Data
     private var r: BinaryReader
     private var width = 4
@@ -60,6 +61,39 @@ public final class NutScript {
         try tag(0x5441494c)
         guard r.offset == closureEnd else { throw PortError("SCRP closure length mismatch: parsed \(r.offset), header \(closureEnd)") }
         trailerBytes = data.count - closureEnd
+        if trailerBytes > 0 {
+            constantCount = Int(try r.integer(UInt32.self))
+            guard constantCount <= r.remaining / 8 else { throw PortError("Invalid SCRP constant count") }
+            var source = "", names = Set<String>()
+            func quoted(_ text: String) -> String {
+                "\"" + text.utf8.map { String(format: "\\x%02X", $0) }.joined() + "\""
+            }
+            func string(_ size: Int) throws -> String {
+                let bytes = try r.take(size)
+                guard size > 0, bytes.last == 0, let text = String(data: bytes.dropLast(), encoding: .utf8), !text.contains("\0") else {
+                    throw PortError("Invalid SCRP constant string")
+                }
+                return text
+            }
+            for _ in 0..<constantCount {
+                let name = try string(Int(r.integer(UInt16.self)))
+                guard !name.isEmpty, names.insert(name).inserted else { throw PortError("Empty or duplicate SCRP constant name") }
+                let type = try r.integer(UInt32.self), value: String
+                switch type {
+                case 0x05000002: value = String(try r.integer(Int32.self))
+                case 0x05000004:
+                    let number = Float(bitPattern: try r.integer(UInt32.self))
+                    guard number.isFinite else { throw PortError("Nonfinite SCRP constant") }
+                    value = String(number)
+                case 0x08000010: value = try quoted(string(Int(r.integer(UInt32.self))))
+                default: throw PortError(String(format: "Unsupported SCRP constant type 0x%08X", type))
+                }
+                source += "getroottable()[\(quoted(name))] <- \(value);\n"
+            }
+            guard r.remaining == 0 else { throw PortError("Trailing bytes after SCRP constants") }
+            // Native payload: original closure followed by a constant initializer closure.
+            if !source.isEmpty { nativeClosure.append(try NutScript(Data(source.utf8)).nativeClosure) }
+        }
     }
     private func wide(signed: Bool = false) throws -> Int64 {
         let value: Int64
@@ -115,7 +149,8 @@ public final class NutScript {
             let offset = r.offset
             var ins = BinaryReader(data: try copy(8))
             let a1: Int32 = try ins.integer(), op: UInt8 = try ins.integer(), a0: UInt8 = try ins.integer(), a2: UInt8 = try ins.integer(), a3: UInt8 = try ins.integer()
-            if [1, 8, 9].contains(op) && (a1 < 0 || Int(a1) >= nl) { throw PortError("Invalid literal index at \(offset)") }
+            if [1, 4, 8, 9].contains(op) && (a1 < 0 || Int(a1) >= nl) { throw PortError("Invalid literal index at \(offset)") }
+            if op == 4 && Int(a3) >= nl { throw PortError("Invalid second DLOAD literal index at \(offset)") }
             instructions.append(Instruction(offset: offset, opcode: op, a0: a0, a1: a1, a2: a2, a3: a3))
         }
         try tag(); for _ in 0..<nf { try function(depth: depth + 1) }
@@ -144,6 +179,20 @@ public final class NutScript {
         var result: [String: Int] = [:]
         for f in functions { for i in f.instructions { result[Self.opcodeName(i.opcode), default: 0] += 1 } }
         return result
+    }
+    public func disassembly() -> String {
+        functions.map { fn in
+            let header = "Script: \(fn.source)\nFunction: \(fn.name)"
+            let rows = fn.instructions.enumerated().map { pc, i in
+                var note = ""
+                if [1, 4, 8, 9].contains(i.opcode), let literal = fn.literals[Int(i.a1)] {
+                    note = " " + String(reflecting: literal)
+                }
+                if i.opcode == 4, let literal = fn.literals[Int(i.a3)] { note += " " + String(reflecting: literal) }
+                return "\(pc) line=\(fn.line(at: pc)) offset=\(i.offset) \(Self.opcodeName(i.opcode)) [\(i.a0), \(i.a1), \(i.a2), \(i.a3)]\(note)"
+            }
+            return ([header] + rows).joined(separator: "\n")
+        }.joined(separator: "\n\n")
     }
     public var staticCalls: [String: Int] {
         var result: [String: Int] = [:]

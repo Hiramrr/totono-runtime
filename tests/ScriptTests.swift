@@ -20,6 +20,46 @@ func nutFixture(opcode: UInt8 = 0x13) -> Data {
     return data
 }
 final class ScriptTests: XCTestCase {
+    func testSuspendedProbeDoesNotReportCompletion() throws {
+        XCTAssertThrowsError(try NutScript(Data("suspend(); throw \"must not resume\";".utf8)).probe(execute: true)) {
+            XCTAssertTrue(String(describing: $0).contains("Script suspended"))
+        }
+    }
+    func testImmediateActionsAndIndependentSceneState() throws {
+        try NutScript(Data("""
+        local action = SQAction1D("test");
+        action.setAction(2.0, 7.0, 0, 0);
+        if (action.getNow() != 7.0 || action.getNowNoPower() != 7.0) throw "wrong destination";
+        if (action.isActive() || action.getTimer() != 0 || action.getActionTime() != 0) throw "instant action remains active";
+        action.setTimer(0);
+        action.setTimeScale(0.5);
+        action.setAction(7.0, -2.0, 0, 0);
+        if (action.getNow() != -2.0) throw "replacement failed";
+        try { action.setAction(-2.0, 99.0, 10, 0); } catch (e) {}
+        if (action.getNow() != -2.0) throw "rejected action changed state";
+        local other = SQAction1D("other");
+        other.setAction(0.0, 1.0, 0, 0);
+        if (action.getNow() != -2.0) throw "shared action state";
+        local scene = SQScene("Scene"), second = SQScene("Scene");
+        scene.setEnable(0); scene.setTimeScale(0.5);
+        scene.setEffectTimeScale(0.25); scene.setLightTimeScale(2.0);
+        if (scene._enabled || scene._timeScale != 0.5 || scene._effectTimeScale != 0.25 || scene._lightTimeScale != 2.0) throw "scene state lost";
+        if (!second._enabled || second._timeScale != 1.0) throw "shared scene state";
+        """.utf8)).probe(execute: true)
+    }
+    func testActionsRejectUnsupportedAndInvalidInputs() throws {
+        for statement in [
+            "SQScene(12)", "SQScene(\"Other\")", "SQAction1D(\"\")", "SQAction1D(null)",
+            "a.getNow()", "a.setAction(0, 1, 1, 0)", "a.setAction(0, 1, -1, 0)",
+            "a.setAction(0, 1, 0, 1)", "a.setAction(0, 1, 0.0, 0)",
+            "a.setAction(\"0\", 1, 0, 0)", "a.setAction(0, 1.0 / 0.0, 0, 0)",
+            "a.setAction(0, 0.0 / 0.0, 0, 0)", "a.setTimer(1)", "a.setTimeScale(-1)",
+            "s.setTimeScale(-1)", "s.setEffectTimeScale(null)", "s.setLightTimeScale(\"1\")",
+            "s.setEnable(2)", "s.setEnable(true)", "s.setCamera(null)"
+        ] {
+            XCTAssertThrowsError(try NutScript(Data(("local a = SQAction1D(\"test\"); local s = SQScene(\"Scene\"); " + statement + ";").utf8)).probe(execute: true), statement)
+        }
+    }
     func testSystemFontsAndUnsupportedProfiles() throws {
         try NutScript(Data("""
         local app = SQApp("App");
@@ -66,6 +106,23 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try script.probe(execute: true)) {
             let message = String(describing: $0)
             for field in ["Unsupported opcode", "synthetic.nut", "Line: 1", "Offset:", "Arguments:", "0x3D"] { XCTAssertTrue(message.contains(field), message) }
+        }
+    }
+    func testUnusedUnknownOpcodeLoadsButExecutionFails() throws {
+        for call in ["", "risky();"] {
+            let compiled = try NutScript(Data(("function risky() { return 7; } " + call).utf8))
+            let fn = try XCTUnwrap(compiled.functions.first { $0.name == "risky" })
+            var bytes = compiled.nativeClosure
+            bytes[try XCTUnwrap(fn.instructions.first).offset + 4] = 0x3d
+            let script = try NutScript(bytes, native: true)
+            try script.probe()
+            if call.isEmpty { try script.probe(execute: true) }
+            else {
+                XCTAssertThrowsError(try script.probe(execute: true)) {
+                    let error = String(describing: $0)
+                    for field in ["Unsupported opcode", "0x3D", "Function: risky", "Arguments:", "Offset:"] { XCTAssertTrue(error.contains(field), error) }
+                }
+            }
         }
     }
     func testSourceScanIncludesRealCalls() throws {

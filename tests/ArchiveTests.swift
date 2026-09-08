@@ -83,6 +83,9 @@ final class ArchiveTests: XCTestCase {
         try NutScript(Data("""
         Import("Media\\\\Script\\\\imported.nut");
         if (Answer != 43) { throw "wrong patch precedence"; }
+        Answer = 0;
+        IncludeFile("media/script/imported.nut");
+        if (Answer != 43) { throw "include failed to execute in root"; }
         if (GetScreenWidth() != 1024 || GetScreenHeight() != 576) { throw "wrong dimensions"; }
         """.utf8)).probe(execute: true, files: files)
         XCTAssertThrowsError(try files.read("../setting.ini"))

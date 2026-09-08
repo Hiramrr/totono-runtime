@@ -1,0 +1,84 @@
+#include <squirrel.h>
+
+// Compatibility code written from calls in the local scripts, not original source.
+// Only immediate actions are supported until a frame scheduler drives timers.
+SQRESULT tn_register_scene(HSQUIRRELVM vm) {
+    const char source[] = R"SQ(
+function _totonoFiniteNumber(value) {
+    local kind = typeof value;
+    if (kind != "integer" && kind != "float") throw "Expected a finite number";
+    if (value != value || value > 3.402823466e38 || value < -3.402823466e38)
+        throw "Expected a finite number";
+    return value.tofloat();
+}
+class SQScene {
+    _enabled = true;
+    _timeScale = 1.0;
+    _effectTimeScale = 1.0;
+    _lightTimeScale = 1.0;
+    constructor(name) {
+        if (name != "Scene") throw "SQScene expects the observed Scene name";
+    }
+    function setEnable(value) {
+        if (typeof value != "integer" || (value != 0 && value != 1)) throw "SQScene.setEnable expects 0 or 1";
+        _enabled = value != 0;
+    }
+    function setTimeScale(value) {
+        value = _totonoFiniteNumber(value);
+        if (value < 0) throw "Negative scene time scale is unsupported";
+        _timeScale = value;
+    }
+    function setEffectTimeScale(value) {
+        value = _totonoFiniteNumber(value);
+        if (value < 0) throw "Negative effect time scale is unsupported";
+        _effectTimeScale = value;
+    }
+    function setLightTimeScale(value) {
+        value = _totonoFiniteNumber(value);
+        if (value < 0) throw "Negative light time scale is unsupported";
+        _lightTimeScale = value;
+    }
+}
+class SQAction1D {
+    _name = null;
+    _now = 0.0;
+    _initialized = false;
+    _timeScale = 1.0;
+    constructor(name) {
+        if (typeof name != "string" || name.len() == 0 || name.len() > 256)
+            throw "SQAction1D expects a nonempty name of at most 256 bytes";
+        _name = name;
+    }
+    function setAction(src, dst, time, tempo) {
+        src = _totonoFiniteNumber(src);
+        dst = _totonoFiniteNumber(dst);
+        if (typeof time != "integer" || time != 0)
+            throw "Unsupported SQAction1D duration: frame scheduling is not implemented";
+        if (typeof tempo != "integer" || tempo != 0)
+            throw "Unsupported SQAction1D tempo";
+        _now = dst;
+        _initialized = true;
+    }
+    function getNow() {
+        if (!_initialized) throw "SQAction1D has no action";
+        return _now;
+    }
+    function getNowNoPower() { return getNow(); }
+    function isActive() { return false; }
+    function getTimer() { return 0; }
+    function getActionTime() { return 0; }
+    function setTimer(value) {
+        if (typeof value != "integer" || value != 0) throw "Immediate SQAction1D timer must be zero";
+    }
+    function setTimeScale(value) {
+        value = _totonoFiniteNumber(value);
+        if (value < 0) throw "Negative action time scale is unsupported";
+        _timeScale = value;
+    }
+}
+)SQ";
+    SQRESULT result = sq_compilebuffer(vm, source, sizeof(source) - 1, "Totono/Scene", SQTrue);
+    if (SQ_SUCCEEDED(result)) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
+    if (SQ_SUCCEEDED(result)) sq_pop(vm, 1);
+    return result;
+}

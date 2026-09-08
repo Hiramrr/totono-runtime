@@ -122,3 +122,21 @@ SQApp tiene una instancia con registro propio de fuentes y libera los objetos Co
 CApp.update consulta getFrameSpeed y gestiona el cierre mediante el gestor de scripts. CScene necesita SQScene y tres SQAction1D para escalas temporales. El siguiente trabajo requiere definir actualización por frame, propiedad de escenas y acciones antes de conectar esas clases con AppKit. No basta con registrar constructores vacíos.
 
 Validación de esta continuación: 24 tests sintéticos aprobados, inventario completo de scripts sin errores, build Release ARM64 sin warnings y firma ad hoc verificada. El ejecutable enlaza sólo bibliotecas del sistema, ahora también Core Text. Los logs están en `.local/tests-continuation.log`, `.local/build-continuation.log`, `.local/scripts-with-constants.json` y `.local/boot-with-constants.log`. La prueba de arranque termina con código 1 ante SQScene, como corresponde a una API pendiente. No se modificaron los recursos originales ni se relajó SHA-256. La discrepancia WebP sigue pendiente.
+
+## Estado posterior a escenas y carga de módulos
+
+La aplicación supera ahora CScene y llega a `sys_val_product.nut`, línea 274. Se detiene en la llamada a `SQApp.defineSoundGroup`, desde CApp.nut, línea 549. El arranque sigue incompleto y el Milestone 1 no está alcanzado.
+
+Cambios comprobados:
+
+- SQScene conserva habilitación y escalas de tiempo de escena, efectos y luces. Son datos de compatibilidad, todavía sin consumidor gráfico.
+- SQAction1D admite setAction con duración y tempo cero, toma el valor de destino y queda inactiva. Sus getters de tiempo devuelven cero porque no admite acciones temporizadas. Rechaza duraciones o tempos no implementados antes de cambiar el estado. Se comprueban valores finitos y escalas no negativas. Esto cubre las tres acciones creadas por CScene durante el arranque, sin simular una animación.
+- IncludeFile ejecuta el recurso en la tabla raíz mediante el mismo lector verificado de Import. N2Framework.include consume una lista de rutas y los archivos incluidos añaden miembros a CCommand. El recorrido observado requiere esa tabla raíz. Caché y otros entornos siguen sin verificar.
+- La VM lanza una excepción al ejecutar un opcode desconocido. El error incluye operandos y offset en bytes dentro de la función, además de la pila con fuente y línea. El lector ya no rechaza una closure completa porque una función no llamada contenga 0x3D. La implementación anterior de la VM carecía de default en ese switch; ahora no puede pasar por una instrucción desconocida sin error.
+- La prueba de diagnóstico detecta suspensión y devuelve error explicando que aún falta conservar la VM entre frames. No confunde suspensión con terminación.
+
+Se examinó 0x3D en CNutStateButton. Aparece dentro de concatenaciones, pero eso no basta para demostrar si convierte, copia o realiza otra operación. No se implementó una hipótesis como comportamiento confirmado. La búsqueda pública y las fuentes locales de MwareStuff no resolvieron su semántica.
+
+Validación: 28 tests sintéticos aprobados. Cubren acciones inmediatas, aislamiento del estado, rechazo de entradas no admitidas, carga de funciones desconocidas sin llamarlas, fallo al ejecutarlas, IncludeFile y suspensión. Build Release ARM64 y firma ad hoc verificados. Logs en `.local/tests-scene.log`, `.local/build-scene.log` y `.local/boot-scene.log`.
+
+El siguiente tramo del arranque pide definir grupos de sonido. Antes de dar por implementado ese método hay que estudiar qué devuelve y cómo se relaciona con volumen, reproducción y configuración. Siguen pendientes el scheduler, gráficos, audio, guardados y los recursos WebP cuyo hash no coincide.

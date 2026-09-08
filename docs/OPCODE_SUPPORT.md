@@ -71,7 +71,10 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `GetScreenWidth` | Lee SCREEN_WIDTH de setting.ini. |
 | `GetScreenHeight` | Lee SCREEN_HEIGHT de setting.ini. |
 | `SQApp` | Constructor y `loadSystemFont` del arranque mediante Core Text. Otros métodos pendientes. |
-| `SQScene` | No implementada. Bloqueo actual en CScene.nut, línea 14. |
+| `SQScene` | Estado de habilitación y tres escalas temporales. Sin renderizado. |
+| `SQAction1D` | Acciones de duración cero y tempo cero. Las acciones temporizadas fallan explícitamente. |
+| `IncludeFile` | Una ruta verificada, ejecución en tabla raíz. |
+| `SQApp.defineSoundGroup` | Pendiente. Bloqueo actual del arranque. |
 | `Print` | Sin ejecución de diálogos. |
 | `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
 | `MusicStart` | No implementada. |
@@ -84,3 +87,5 @@ El informe local contiene 2017 nombres distintos en PREPCALLK. No se incluyen lo
 Los tests cubren parsing, fuente compilada, importación, variables, ramas, closures, generadores, excepciones y fallos explícitos. No existe todavía un test de equivalencia por cada opcode ni por cada método del juego.
 
 El lector valida también los dos índices de literales de DLOAD. Los 546 valores del bloque de constantes SCRP se leen por separado y no alteran los conteos de opcodes originales.
+
+La VM detiene con una excepción la ejecución de opcodes desconocidos. Permite cargar funciones que los contienen si aún no se ejecutan. Esto no implementa 0x3D, ni lo sustituye por MOVE u otra instrucción. Los errores incluyen fuente y función en la pila, offset relativo a la función y operandos.

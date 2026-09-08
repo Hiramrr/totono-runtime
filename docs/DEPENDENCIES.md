@@ -17,6 +17,7 @@ Las fuentes modificadas tienen un comentario al principio. Cambios sobre Squirre
 - Incluir `math.h` antes de definir la macro interna `type`, que entra en conflicto con libc++ moderna.
 - Sustituir formatos `sprintf` y `vsprintf` por versiones acotadas. Dimensionar el buffer de errores antes de formatear.
 - Corregir los formatos de enteros y punteros para LP64.
+- Añadir un caso de error a la ejecución de opcodes desconocidos, con operandos y offset relativo a la función. El switch original no tenía caso por defecto.
 - Corregir el condicional duplicado de `sq_rawdeleteslot`, según el comportamiento de la implementación oficial posterior.
 
 Los opcodes originales no se han modificado. El lector Swift transforma los campos serializados de 32 bits al formato de datos de la VM de 64 bits en memoria. Esto no convierte código x86. La semántica de desbordamiento de enteros de 32 bits aún requiere compatibilidad explícita; ampliar el almacenamiento no demuestra equivalencia total de ejecución.
@@ -32,3 +33,5 @@ Python con cryptography, zstandard y pefile sólo se usó en los experimentos ex
 NitroSharp, nipa y libnpengine son referencias estudiadas, no dependencias del ejecutable. Los logs de sus experimentos están en `.local/` y los checkouts en `.research/`, ambos fuera de Git.
 
 El registro inicial de fuentes usa [CTFontCreateWithName](https://developer.apple.com/documentation/coretext/ctfontcreatewithname(_:_:_:)). Como Core Text puede sustituir nombres, se comprueba que el nombre PostScript resultante sea HiraginoSans-W3. Esta sustitución de MS PGothic es provisional y no promete igualdad de métricas. No se descargan fuentes.
+
+`src/Native/Scene.cpp` contiene código de compatibilidad propio ejecutado por Squirrel. Se escribió a partir de llamadas observadas en los scripts locales. Implementa estado de escena y acciones inmediatas, sin código propietario ni bibliotecas nuevas.

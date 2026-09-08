@@ -13,6 +13,8 @@
 #include <map>
 #include <new>
 
+SQRESULT tn_register_scene(HSQUIRRELVM vm);
+
 static char appTag;
 struct AppState {
     std::map<std::string, CTFontRef> fonts;
@@ -112,7 +114,8 @@ static void compileError(HSQUIRRELVM vm, const SQChar *description, const SQChar
 static SQInteger importScript(HSQUIRRELVM vm) {
     auto *context = static_cast<Context *>(sq_getforeignptr(vm));
     const SQChar *path = nullptr;
-    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getstring(vm, 2, &path))) return sq_throwerror(vm, "Import expects exactly one path");
+    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getstring(vm, 2, &path)) || strlen(path) != (size_t)sq_getsize(vm, 2))
+        return sq_throwerror(vm, "Script import expects exactly one path without embedded NUL");
     if (context->active.size() >= 64 || !context->active.insert(path).second) return sq_throwerror(vm, "Recursive Import cycle or depth limit");
     char error[4096] = {}; size_t size = 0;
     uint8_t *bytes = context->loader(context->user, path, &size, error, sizeof(error));
@@ -153,12 +156,18 @@ int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int he
     registerApp(vm);
     if (loader) {
         sq_pushroottable(vm); sq_pushstring(vm, "Import", -1); sq_newclosure(vm, importScript, 0); sq_newslot(vm, -3, SQFalse);
+        sq_pushstring(vm, "IncludeFile", -1); sq_newclosure(vm, importScript, 0); sq_newslot(vm, -3, SQFalse);
         sq_pushstring(vm, "GetScreenWidth", -1); sq_newclosure(vm, screenWidth, 0); sq_newslot(vm, -3, SQFalse);
         sq_pushstring(vm, "GetScreenHeight", -1); sq_newclosure(vm, screenHeight, 0); sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
     }
     Input input {data, size, 0};
-    SQRESULT result = loadScriptPayload(vm, input, execute != 0);
+    SQRESULT result = tn_register_scene(vm);
+    if (SQ_SUCCEEDED(result)) result = loadScriptPayload(vm, input, execute != 0);
     if (SQ_SUCCEEDED(result) && execute) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
+    if (SQ_SUCCEEDED(result) && execute && sq_getvmstate(vm) == SQ_VMSTATE_SUSPENDED) {
+        message = "Script suspended; persistent VM and frame scheduling are not implemented in this diagnostic probe";
+        result = SQ_ERROR;
+    }
     if (SQ_FAILED(result) && message.empty()) {
         sq_getlasterror(vm); const SQChar *detail = nullptr;
         if (SQ_SUCCEEDED(sq_getstring(vm, -1, &detail))) message = detail;

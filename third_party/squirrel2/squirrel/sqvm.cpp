@@ -721,6 +721,13 @@ exception_restore:
 			//scprintf("\n[%d] %s %d %d %d %d\n",ci->_ip-ci->_iv->_vals,g_InstrDesc[_i_.op].name,arg0,arg1,arg2,arg3);
 			switch(_i_.op)
 			{
+			default: {
+                SQFunctionProto *function = _funcproto(_closure(ci->_closure)->_function);
+                long offset = (long)((ci->_ip - 1 - function->_instructions) * sizeof(SQInstruction));
+                Raise_Error(_SC("Unsupported opcode\nOpcode: 0x%02X\nOffset: %ld bytes within function\nArguments: [%u, %d, %u, %u]"),
+                    (unsigned)_i_.op, offset, (unsigned)_i_._arg0, (int)_i_._arg1, (unsigned)_i_._arg2, (unsigned)_i_._arg3);
+                SQ_THROW();
+            }
 			case _OP_LINE:
 				if(type(_debughook) != OT_NULL && _rawval(_debughook) != _rawval(ci->_closure))
 					CallDebugHook(_SC('l'),arg1);

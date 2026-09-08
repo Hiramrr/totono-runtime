@@ -159,13 +159,6 @@ public final class NutScript {
         functions.append(ScriptFunction(source: source, name: name, instructions: instructions, literals: literals, lines: lines))
     }
     public func probe(execute: Bool = false, files: GameFiles? = nil) throws {
-        do {
-            for fn in functions {
-                for (pc, i) in fn.instructions.enumerated() where Int(i.opcode) >= Self.opcodeNames.count {
-                    throw PortError("Unsupported opcode\nScript: \(fn.source)\nLine: \(fn.line(at: pc))\nFunction: \(fn.name)\nOffset: \(i.offset)\nOpcode: \(Self.opcodeName(i.opcode))\nArguments: [\(i.a0), \(i.a1), \(i.a2), \(i.a3)]")
-                }
-            }
-        }
         let data = nativeClosure
         let resolution = try files?.screenSize() ?? (0, 0)
         let loader = files.map { ScriptLoader(files: $0) }
@@ -212,7 +205,7 @@ private let loadScript: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<
     do {
         let loader = Unmanaged<ScriptLoader>.fromOpaque(context).takeUnretainedValue()
         let script = try NutScript(loader.files.read(String(cString: path)))
-        // Fail on unknown instructions before passing a closure to the upstream VM.
+        // Validate loading; the VM traps unsupported instructions if execution reaches them.
         try script.probe()
         let bytes = script.nativeClosure
         guard let output = malloc(bytes.count)?.assumingMemoryBound(to: UInt8.self) else { throw PortError("Script allocation failed") }

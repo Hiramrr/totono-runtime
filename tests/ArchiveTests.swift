@@ -1,0 +1,116 @@
+import XCTest
+@testable import Core
+
+// All bytes in these fixtures are created here. No game data is included.
+func npkFixture(_ files: [(String, Data)], badHash: Bool = false, compressed: Data? = nil) throws -> Data {
+    let key = NPKArchive.profiles[0].1, iv = Data(repeating: 7, count: 16)
+    let payloads = try files.map { try aes(compressed ?? $0.1, key: key, iv: iv, encrypt: true) }
+    func table(start: Int) -> Data {
+        var table = Data(), offset = start
+        for (index, file) in files.enumerated() {
+            let name = Data(file.0.utf8)
+            table.appendLE(UInt8(0)); table.appendLE(UInt16(name.count)); table.append(name)
+            table.appendLE(UInt32(file.1.count)); table.append(badHash ? Data(repeating: 0, count: 32) : file.1.sha256)
+            table.appendLE(UInt32(1)); table.appendLE(UInt64(offset)); table.appendLE(UInt32(payloads[index].count))
+            table.appendLE(UInt32(compressed?.count ?? file.1.count)); table.appendLE(UInt32(file.1.count)); offset += payloads[index].count
+        }
+        return table
+    }
+    let indexSize = try aes(table(start: 0), key: key, iv: iv, encrypt: true).count
+    var header = Data("NPK3".utf8); header.appendLE(UInt32(1)); header.append(iv)
+    header.appendLE(UInt32(files.count)); header.appendLE(UInt32(indexSize))
+    header.append(try aes(table(start: 32 + indexSize), key: key, iv: iv, encrypt: true))
+    for payload in payloads { header.append(payload) }
+    return header
+}
+
+final class ArchiveTests: XCTestCase {
+    var folder: URL!
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: folder) }
+    func archive(_ data: Data) throws -> NPKArchive {
+        let url = folder.appendingPathComponent("test.npk"); try data.write(to: url)
+        return try NPKArchive(url: url)
+    }
+    func testReadOnlyUnicodeAndHash() throws {
+        let content = Data("synthetic content".utf8)
+        let bytes = try npkFixture([("media/画像.txt", content)])
+        let a = try archive(bytes)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: a.url.path)
+        XCTAssertEqual(try a.read(a.entries[0]), content)
+        XCTAssertEqual(try Data(contentsOf: a.url), bytes)
+    }
+    func testEmptyFile() throws {
+        let a = try archive(npkFixture([("empty.txt", Data())]))
+        XCTAssertEqual(try a.read(a.entries[0]), Data())
+    }
+    func testTruncatedHeadersAndIndex() throws {
+        let bytes = try npkFixture([("test.txt", Data([1, 2, 3]))])
+        for n in [0, 4, 31, 32, bytes.count - 1] { XCTAssertThrowsError(try archive(bytes.prefix(n))) }
+    }
+    func testUnknownVersionAndImpossibleIndex() throws {
+        var bytes = try npkFixture([("test.txt", Data([1]))]); bytes[4] = 9
+        XCTAssertThrowsError(try archive(bytes))
+        bytes[4] = 1; bytes.replaceSubrange(28..<32, with: [255, 255, 255, 127])
+        XCTAssertThrowsError(try archive(bytes))
+    }
+    func testWrongKey() throws {
+        let a = try archive(npkFixture([("test.txt", Data([1]))]))
+        XCTAssertThrowsError(try NPKArchive(url: a.url, customKey: Data(repeating: 0, count: 32)))
+    }
+    func testTamperedPayloadAndHash() throws {
+        let bad = try archive(npkFixture([("test.txt", Data([1, 2, 3]))], badHash: true))
+        XCTAssertThrowsError(try bad.read(bad.entries[0]))
+        var bytes = try npkFixture([("test.txt", Data([1, 2, 3]))]); bytes[bytes.count - 1] ^= 0xff
+        let a = try archive(bytes)
+        XCTAssertThrowsError(try a.read(a.entries[0]))
+    }
+    func testDuplicateAndUnsafeEntryNames() throws {
+        for names in [["../x"], ["/x"], ["a", "A"], ["C:\\x"]] {
+            XCTAssertThrowsError(try archive(npkFixture(names.map { ($0, Data([1])) })))
+        }
+    }
+    func testPatchPrecedenceAndImport() throws {
+        let setting = Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8)
+        try npkFixture([("setting.ini", setting), ("media/script/imported.nut", Data("Answer <- 42;\n".utf8))]).write(to: folder.appendingPathComponent("base.npk"))
+        let patch = folder.appendingPathComponent("patch"); try FileManager.default.createDirectory(at: patch, withIntermediateDirectories: true)
+        try npkFixture([("media/script/imported.nut", Data("Answer <- 43;\n".utf8))]).write(to: patch.appendingPathComponent("_base.npk"))
+        let files = try GameFiles(root: folder)
+        XCTAssertEqual(files.overrides, 1)
+        try NutScript(Data("""
+        Import("Media\\\\Script\\\\imported.nut");
+        if (Answer != 43) { throw "wrong patch precedence"; }
+        if (GetScreenWidth() != 1024 || GetScreenHeight() != 576) { throw "wrong dimensions"; }
+        """.utf8)).probe(execute: true, files: files)
+        XCTAssertThrowsError(try files.read("../setting.ini"))
+    }
+    func testCLIWithoutFilterListsAndVerifiesAllResources() throws {
+        let url = folder.appendingPathComponent("base.npk")
+        try npkFixture([("a.txt", Data([1])), ("b.txt", Data([2]))], badHash: true).write(to: url)
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        func run(_ command: String) throws -> (Int32, Data) {
+            let process = Process(), output = Pipe()
+            process.executableURL = repo.appendingPathComponent(".build/debug/Totono")
+            process.arguments = [command, folder.path]
+            process.standardOutput = output; process.standardError = FileHandle.nullDevice
+            try process.run(); let data = output.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
+            return (process.terminationStatus, data)
+        }
+        let list = try run("list")
+        XCTAssertEqual(list.0, 0); XCTAssertEqual(String(decoding: list.1, as: UTF8.self), "a.txt\nb.txt\n")
+        let verify = try run("verify")
+        XCTAssertEqual(verify.0, 1)
+        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: verify.1) as? [String: Any])
+        XCTAssertEqual(report["checked"] as? Int, 2); XCTAssertEqual(report["passed"] as? Int, 0)
+    }
+    func testZstdFrame() throws {
+        // Zstandard frame for 1000 ASCII 'A' characters, produced independently by python-zstandard.
+        let compressed = Data.fromHex("28b52ffd60e8024d00001041410100e32b8005")
+        let content = Data(repeating: 65, count: 1000)
+        let a = try archive(npkFixture([("synthetic.txt", content)], compressed: compressed))
+        XCTAssertEqual(try a.read(a.entries[0]), content)
+    }
+}

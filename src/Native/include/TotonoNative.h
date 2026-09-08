@@ -1,0 +1,19 @@
+#ifndef TOTONO_NATIVE_H
+#define TOTONO_NATIVE_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+int tn_aes(const uint8_t *data, size_t size, const uint8_t *key, const uint8_t *iv, uint8_t *out, size_t *out_size, int encrypt);
+int tn_zstd(const uint8_t *data, size_t size, uint8_t *out, size_t out_size);
+void tn_sha256(const uint8_t *data, size_t size, uint8_t *out);
+// Executes only explicitly requested diagnostic probes. No host filesystem or OS library.
+typedef uint8_t *(*TNLoadScript)(void *context, const char *path, size_t *size, char *error, size_t capacity);
+uint8_t *tn_compile(const uint8_t *data, size_t size, size_t *compiled_size, char *error, size_t capacity);
+void tn_free(void *pointer);
+int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
+#ifdef __cplusplus
+}
+#endif
+#endif

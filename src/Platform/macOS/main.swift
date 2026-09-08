@@ -1,0 +1,80 @@
+import Foundation
+import AppKit
+import Core
+
+func json(_ value: Any) throws {
+    let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])
+    FileHandle.standardOutput.write(data); print()
+}
+func cli(_ args: [String]) throws -> Bool {
+    guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
+    if command == "--help" {
+        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
+    }
+    guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
+    let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true))
+    switch command {
+    case "inspect", "--validate-game":
+        var validation = "valid"
+        do { try game.validate() } catch { validation = String(describing: error) }
+        let result: [String: Any] = ["game": "Totono Mware candidate", "validation": validation, "validationScope": "archive indexes, boot resources and category presence; not full payload integrity or playability", "archives": game.archives.map { ["name": $0.url.lastPathComponent, "profile": $0.profile, "entries": $0.entries.count, "indexSHA256": $0.indexDigest] as [String: Any] }, "uniqueResources": game.files.count, "patchOverrides": game.overrides, "formats": game.counts, "runtimePlayable": false]
+        if args.contains("--json") { try json(result) } else {
+            print("Game detected: Totono / Mware NPK3 candidate\nArchives: \(game.archives.count)\nUnique resources: \(game.files.count)\nPatch overrides: \(game.overrides)")
+            for (ext, count) in game.counts.sorted(by: { $0.key < $1.key }) { print("\(ext.isEmpty ? "no extension" : ext): \(count)") }
+            print("Index and boot-resource checks: \(validation)\nPlayability: not yet implemented")
+        }
+        if validation != "valid" { throw PortError(validation) }
+        if command == "--validate-game" {
+            if let background = game.files.keys.sorted().first(where: { $0.hasPrefix("media/cg/bg/") && $0.hasSuffix(".png") }) { _ = try game.read(background) }
+            try NutScript(game.read("media/script/main.nut")).probe(execute: true, files: game)
+            throw PortError("Game assets read, but scene, audio, video and save compatibility are not implemented")
+        }
+    case "list":
+        let filter = args.count > 2 ? args[2].lowercased() : ""
+        for path in game.files.keys.sorted() where filter.isEmpty || path.contains(filter) { print(path) }
+    case "verify":
+        let filter = args.count > 2 ? args[2].lowercased() : ""
+        var checked = 0, errors: [[String: String]] = []
+        for path in game.files.keys.sorted() where filter.isEmpty || path.contains(filter) {
+            checked += 1
+            do { _ = try game.read(path) } catch { errors.append(["resource": path, "error": String(describing: error)]) }
+        }
+        guard checked > 0 else { throw PortError("No resources match the verification filter") }
+        try json(["checked": checked, "passed": checked - errors.count, "errors": errors])
+        if !errors.isEmpty { throw PortError("Resource verification failed: \(errors.count) of \(checked)") }
+    case "read":
+        guard args.count == 3 else { throw PortError("read requires a virtual path") }
+        FileHandle.standardOutput.write(try game.read(args[2]))
+    case "--probe-script", "--boot":
+        let path = args.count > 2 ? args[2] : "media/script/main.nut"
+        let script = try NutScript(game.read(path)); try script.probe(execute: command == "--boot", files: command == "--boot" ? game : nil)
+        print("Squirrel 2.2.5 ARM64: \(command == "--boot" ? "executed" : "loaded") \(path)")
+    case "scripts":
+        var ops: [String: Int] = [:], calls: [String: Int] = [:], errors: [[String: String]] = [], source: [String] = [], binary = 0, trailers = 0
+        for path in game.files.keys.sorted() where path.hasSuffix(".nut") {
+            do {
+                let script = try NutScript(game.read(path))
+                if script.isSource { try script.probe(); source.append(path) } else { binary += 1 }
+                if script.trailerBytes > 0 { trailers += 1 }
+                ops.merge(script.opcodes, uniquingKeysWith: +); calls.merge(script.staticCalls, uniquingKeysWith: +)
+            } catch { errors.append(["script": path, "error": String(describing: error)]) }
+        }
+        try json(["binaryScripts": binary, "sourceScripts": source, "scriptsWithSCRPTrailer": trailers, "vmOpcodes": ops, "staticMethodLookups": calls, "errors": errors, "note": "PREPCALLK names include script methods and native APIs. Source files are compiled with Squirrel 2.2.5 and included in counts. Runtime support is not implied by parsing."])
+        if !errors.isEmpty { throw PortError("Script scan incomplete: \(errors.count) errors") }
+    default: throw PortError("Unknown option: \(command)")
+    }
+    return true
+}
+
+do {
+    let args = Array(CommandLine.arguments.dropFirst())
+    if try !cli(args) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = AppDelegate(arguments: args)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8)); exit(1)
+}

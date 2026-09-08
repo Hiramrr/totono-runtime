@@ -1,0 +1,176 @@
+import Foundation
+import Native
+
+public struct Instruction: Codable {
+    public let offset: Int
+    public let opcode: UInt8
+    public let a0: UInt8
+    public let a1: Int32
+    public let a2: UInt8
+    public let a3: UInt8
+}
+public struct ScriptFunction {
+    public let source: String
+    public let name: String
+    public let instructions: [Instruction]
+    public let literals: [String?]
+    public let lines: [(Int, Int)]
+    public func line(at pc: Int) -> Int { lines.last(where: { $0.1 <= pc })?.0 ?? 0 }
+}
+
+public final class NutScript {
+    public let isSource: Bool
+    public private(set) var functions: [ScriptFunction] = []
+    public private(set) var nativeClosure = Data()
+    public private(set) var trailerBytes = 0
+    public let original: Data
+    private var r: BinaryReader
+    private var width = 4
+    private var functionCount = 0
+    public static let opcodeNames = [
+        "LINE", "LOAD", "LOADINT", "LOADFLOAT", "DLOAD", "TAILCALL", "CALL", "PREPCALL", "PREPCALLK", "GETK", "MOVE", "NEWSLOT", "DELETE", "SET", "GET", "EQ", "NE", "ARITH", "BITW", "RETURN", "LOADNULLS", "LOADROOTTABLE", "LOADBOOL", "DMOVE", "JMP", "JNZ", "JZ", "LOADFREEVAR", "VARGC", "GETVARGV", "NEWTABLE", "NEWARRAY", "APPENDARRAY", "GETPARENT", "COMPARITH", "COMPARITHL", "INC", "INCL", "PINC", "PINCL", "CMP", "EXISTS", "INSTANCEOF", "AND", "OR", "NEG", "NOT", "BWNOT", "CLOSURE", "YIELD", "RESUME", "FOREACH", "POSTFOREACH", "DELEGATE", "CLONE", "TYPEOF", "PUSHTRAP", "POPTRAP", "THROW", "CLASS", "NEWSLOTA"
+    ]
+    public static func opcodeName(_ value: UInt8) -> String { Int(value) < opcodeNames.count ? opcodeNames[Int(value)] : String(format: "UNKNOWN_0x%02X", value) }
+
+    public init(_ data: Data, native: Bool = false) throws {
+        original = data
+        r = BinaryReader(data: data)
+        isSource = !data.starts(with: Data("SCRP".utf8)) && !data.starts(with: Data([0xfa, 0xfa]))
+        if isSource {
+            guard String(data: data, encoding: .utf8) != nil else { throw PortError("Unsupported NUT text encoding") }
+            var size = 0, error = [CChar](repeating: 0, count: 4096)
+            let pointer = data.withUnsafeBytes { tn_compile($0.bindMemory(to: UInt8.self).baseAddress, data.count, &size, &error, error.count) }
+            guard let pointer else { throw PortError("Squirrel compile failed\n" + String(cString: error)) }
+            defer { tn_free(pointer) }
+            let compiled = try NutScript(Data(bytes: pointer, count: size), native: true)
+            functions = compiled.functions; nativeClosure = compiled.nativeClosure
+            return
+        }
+        var closureEnd = data.count
+        if data.starts(with: Data("SCRP".utf8)) {
+            try r.expect(Data("SCRP".utf8))
+            let start = Int(try r.integer(UInt32.self)), length = Int(try r.integer(UInt32.self)), end = Int(try r.integer(UInt32.self))
+            guard start == 16, length >= 10, end == start + length, end <= data.count else { throw PortError("Invalid SCRP bytecode bounds") }
+            closureEnd = end
+        } else { width = native ? 8 : 4 }
+        try r.expect(Data([0xfa, 0xfa])); nativeClosure.append(contentsOf: [0xfa, 0xfa])
+        try tag(0x53514952)
+        guard try wide() == 1 else { throw PortError("Unsupported Squirrel character width") }
+        try function(depth: 0)
+        try tag(0x5441494c)
+        guard r.offset == closureEnd else { throw PortError("SCRP closure length mismatch: parsed \(r.offset), header \(closureEnd)") }
+        trailerBytes = data.count - closureEnd
+    }
+    private func wide(signed: Bool = false) throws -> Int64 {
+        let value: Int64
+        if width == 4 {
+            let bits: UInt32 = try r.integer()
+            value = signed ? Int64(Int32(bitPattern: bits)) : Int64(bits)
+        } else { value = try r.integer(Int64.self) }
+        nativeClosure.appendLE(value)
+        return value
+    }
+    private func count() throws -> Int {
+        let n = try wide()
+        guard n >= 0, n <= 2_000_000, n <= r.data.count else { throw PortError("Invalid Squirrel count at \(r.offset - width)") }
+        return Int(n)
+    }
+    private func tag(_ expected: Int64 = 0x50415254) throws {
+        let off = r.offset
+        guard try wide() == expected else { throw PortError("Invalid Squirrel section at \(off)") }
+    }
+    private func copy(_ n: Int) throws -> Data {
+        let bytes = try r.take(n); nativeClosure.append(bytes); return bytes
+    }
+    private func object() throws -> String? {
+        let type: UInt32 = try r.integer(); nativeClosure.appendLE(type)
+        switch type {
+        case 0x08000010:
+            let n = try count(), bytes = try copy(n)
+            // Preserve original bytes in the native stream. Fallback is for debug names only.
+            return String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .shiftJIS)
+        case 0x05000002: _ = try wide(signed: true); return nil
+        case 0x05000004: _ = try copy(4); return nil
+        case 0x01000001: return nil
+        default: throw PortError(String(format: "Unsupported Squirrel literal 0x%08X at %d", type, r.offset - 4))
+        }
+    }
+    private func function(depth: Int) throws {
+        functionCount += 1
+        guard depth < 128, functionCount <= 100_000 else { throw PortError("Squirrel function nesting/count limit") }
+        try tag(); let source = try object() ?? "?", name = try object() ?? "<anonymous>"
+        try tag()
+        let nl = try count(), np = try count(), no = try count(), nv = try count(), ni = try count(), nd = try count(), nc = try count(), nf = try count()
+        try tag(); var literals: [String?] = []
+        for _ in 0..<nl { literals.append(try object()) }
+        try tag(); for _ in 0..<np { _ = try object() }
+        try tag(); for _ in 0..<no { _ = try wide(); _ = try object(); _ = try object() }
+        try tag(); for _ in 0..<nv { _ = try object(); for _ in 0..<3 { _ = try wide() } }
+        try tag(); var lines: [(Int, Int)] = []
+        for _ in 0..<ni { lines.append((Int(try wide()), Int(try wide()))) }
+        try tag(); for _ in 0..<nd { _ = try wide(signed: true) }
+        try tag(); var instructions: [Instruction] = []
+        guard nc <= r.remaining / 8 else { throw PortError("Truncated instruction array") }
+        for _ in 0..<nc {
+            let offset = r.offset
+            var ins = BinaryReader(data: try copy(8))
+            let a1: Int32 = try ins.integer(), op: UInt8 = try ins.integer(), a0: UInt8 = try ins.integer(), a2: UInt8 = try ins.integer(), a3: UInt8 = try ins.integer()
+            if [1, 8, 9].contains(op) && (a1 < 0 || Int(a1) >= nl) { throw PortError("Invalid literal index at \(offset)") }
+            instructions.append(Instruction(offset: offset, opcode: op, a0: a0, a1: a1, a2: a2, a3: a3))
+        }
+        try tag(); for _ in 0..<nf { try function(depth: depth + 1) }
+        let stack = try wide(); let flags = try copy(2)
+        guard stack >= 0, stack <= 255, flags.allSatisfy({ $0 <= 1 }) else { throw PortError("Invalid function stack or flags") }
+        functions.append(ScriptFunction(source: source, name: name, instructions: instructions, literals: literals, lines: lines))
+    }
+    public func probe(execute: Bool = false, files: GameFiles? = nil) throws {
+        do {
+            for fn in functions {
+                for (pc, i) in fn.instructions.enumerated() where Int(i.opcode) >= Self.opcodeNames.count {
+                    throw PortError("Unsupported opcode\nScript: \(fn.source)\nLine: \(fn.line(at: pc))\nFunction: \(fn.name)\nOffset: \(i.offset)\nOpcode: \(Self.opcodeName(i.opcode))\nArguments: [\(i.a0), \(i.a1), \(i.a2), \(i.a3)]")
+                }
+            }
+        }
+        let data = nativeClosure
+        let resolution = try files?.screenSize() ?? (0, 0)
+        let loader = files.map { ScriptLoader(files: $0) }
+        let context = loader.map { Unmanaged.passUnretained($0).toOpaque() }
+        var error = [CChar](repeating: 0, count: 16384)
+        let result = data.withUnsafeBytes { tn_squirrel($0.bindMemory(to: UInt8.self).baseAddress, data.count, execute ? 1 : 0, resolution.0, resolution.1, loader == nil ? nil : loadScript, context, &error, error.count) }
+        withExtendedLifetime(loader) {}
+        guard result == 0 else { throw PortError("Squirrel \(execute ? "execution" : "load") failed\n" + String(cString: error)) }
+    }
+    public var opcodes: [String: Int] {
+        var result: [String: Int] = [:]
+        for f in functions { for i in f.instructions { result[Self.opcodeName(i.opcode), default: 0] += 1 } }
+        return result
+    }
+    public var staticCalls: [String: Int] {
+        var result: [String: Int] = [:]
+        for f in functions { for i in f.instructions where i.opcode == 8 {
+            if let name = f.literals[Int(i.a1)] { result[name, default: 0] += 1 }
+        } }
+        return result
+    }
+}
+
+private final class ScriptLoader {
+    let files: GameFiles
+    init(files: GameFiles) { self.files = files }
+}
+private let loadScript: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<Int>?, UnsafeMutablePointer<CChar>?, Int) -> UnsafeMutablePointer<UInt8>? = { context, path, size, error, capacity in
+    guard let context, let path, let size else { return nil }
+    do {
+        let loader = Unmanaged<ScriptLoader>.fromOpaque(context).takeUnretainedValue()
+        let script = try NutScript(loader.files.read(String(cString: path)))
+        // Fail on unknown instructions before passing a closure to the upstream VM.
+        try script.probe()
+        let bytes = script.nativeClosure
+        guard let output = malloc(bytes.count)?.assumingMemoryBound(to: UInt8.self) else { throw PortError("Script allocation failed") }
+        bytes.copyBytes(to: output, count: bytes.count); size.pointee = bytes.count
+        return output
+    } catch let problem {
+        if let error, capacity > 0 { String(describing: problem).withCString { _ = strncpy(error, $0, capacity - 1) }; error[capacity - 1] = 0 }
+        return nil
+    }
+}

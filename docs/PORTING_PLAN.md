@@ -2,7 +2,7 @@
 
 ## Decisión basada en la instalación local
 
-Fecha de análisis: 2026-09-05. La carpeta inicial no tenía repositorio Git ni código del port. Contiene una edición Windows de Totono con Mware y NPK3, además de un parche español identificado por `setting.ini`. No es la edición N2System/NPA que presupone el planteamiento inicial. Se preservan los originales en su ubicación. El repositorio usa una lista de rutas permitidas y excluye recursos propietarios y resultados locales.
+Análisis iniciado el 2026-09-05, actualizado el 2026-09-08. La carpeta inicial no tenía repositorio Git ni código del port. Contiene una edición Windows de Totono con Mware y NPK3, además de un parche español identificado por `setting.ini`. No es la edición N2System/NPA que presupone el planteamiento inicial. Se preservan los originales en su ubicación. El repositorio usa una lista de rutas permitidas y excluye recursos propietarios y resultados locales.
 
 La elección inicial es D, una aplicación nativa pequeña con la VM abierta Squirrel y una capa de compatibilidad Mware específica. A y B se estudiaron primero. NitroSharp interpreta NsScript, mientras que estos scripts son closures serializadas Squirrel dentro de SCRP. Adaptar su VM no resolvería este cambio de lenguaje. Su arquitectura de entidades y temporización puede orientar decisiones posteriores, pero no se incorpora código de NitroSharp por ahora.
 
@@ -10,11 +10,11 @@ La elección inicial es D, una aplicación nativa pequeña con la VM abierta Squ
 
 - NitroSharp `e3869842bb5bdd5ed95344027297620cd54454a6`, rama `rebuild`, sin cambios: `dotnet build NitroSharp.slnx` termina con 0 errores y 184 advertencias en .NET 10.0.107 ARM64. El README todavía menciona .NET 7 y un nombre antiguo de solución.
 - Arranque sin cambios: `FileLoadException`, arquitectura del assembly incompatible. `Game.csproj` fija `PlatformTarget=x64` y parámetros AOT `avx2,aes`.
-- Rebuild con `-p:PlatformTarget=ARM64`, sin editar fuentes: 0 errores y 25 advertencias. El arranque siguiente se investiga desde su directorio de salida.
+- Rebuild con `-p:PlatformTarget=ARM64`, sin editar fuentes: 0 errores y 25 advertencias. El arranque desde su directorio de salida falla al intentar cargar `d3d11.dll`, porque el backend configurado es Direct3D11. Log: `.local/nitrosharp-arm64-run3.log`.
 - Los paquetes nativos incluidos tienen FFmpeg sólo para Windows x64 y FreeType/OpenAL para macOS x64. Hay resolución de bibliotecas macOS y ventana SDL3/Cocoa en las fuentes; eso no demuestra ejecución ARM64. Faltan validar Metal, shaders y ABI multimedia.
 - nipa `248ba4b1706ca033e9b60be15273b7eaad478398` soporta Totono NPA. Usa Win32 y zlib. No lee NPK3 ni interpreta scripts. Su identificador Totono no significa compatibilidad con esta edición.
 - MwareStuff `043e345f1534cbf9e152fb2f863063d994425089` documenta NPK2/3 y ofrece herramientas de traducción NUT. Se reutiliza el conocimiento del formato y las claves públicas de compatibilidad. No se ejecutan sus hooks ni inyectores Windows.
-- Reconocimiento preliminar: 1,457 closures SCRP analizadas estructuralmente, tres casos pendientes entre scripts base y parche. Se detectaron 57 valores distintos de opcode. El inventario final debe incluir los casos pendientes y distinguir instrucciones VM de funciones del juego.
+- Reconocimiento final del índice efectivo: 1,458 closures SCRP y un NUT fuente. El parser recorre todos sin errores y compila el NUT fuente para incluirlo en el inventario. Hay 57 valores de opcode distintos. Uno es `0x3D`, ausente en Squirrel 2.2.5. Las llamadas estáticas no deben confundirse con APIs nativas.
 
 Los logs completos permanecen en `.local/`, fuera de Git. No se ejecutó ni descompiló código del EXE original.
 
@@ -25,7 +25,7 @@ Los logs completos permanecen en `.local/`, fuera de Git. No se ejecutó ni desc
 | Paquete | Entradas | Contenido observado |
 | --- | ---: | --- |
 | cg-001.npk | 5,194 | 5,191 PNG, 2 JPG y una entrada sin extensión |
-| dx.npk | 14 | WMV, codecs aún por inspeccionar |
+| dx.npk | 14 | WMV3 y audio WMAv2, verificados en los 14 archivos |
 | font.npk | 5 | 3 OTF y 2 TTF |
 | script.npk | 1,459 | NUT |
 | sound.npk | 379 | Ogg |
@@ -35,7 +35,7 @@ Los logs completos permanecen en `.local/`, fuera de Git. No se ejecutó ni desc
 
 NPK3 tiene cabecera de 32 bytes, IV de 16 bytes, cantidad de entradas y longitud del índice cifrado. AES-256-CBC con padding PKCS7 protege índice y segmentos independientes. Cada entrada tiene ruta UTF-8, tamaño, SHA-256 y segmentos con offset de 64 bits, tamaño cifrado, tamaño comprimido y tamaño descomprimido. Zstandard comprime los segmentos cuando el tamaño almacenado es menor. Leer bajo demanda, validar límites y hash, sin extracción masiva.
 
-SCRP contiene bytecode Squirrel, con tag FAFA y cabecera SQIR. El perfil observado usa enteros serializados de 32 bits. No confundir ancho de datos con arquitectura del ejecutable macOS. Hay tablas de literales, funciones, instrucciones, líneas y un bloque adicional que requiere estudio. La revisión exacta y la carga en una VM abierta deben confirmarse experimentalmente.
+SCRP contiene bytecode Squirrel, con tag FAFA y cabecera SQIR. El perfil observado usa enteros serializados de 32 bits. No confundir ancho de datos con arquitectura del ejecutable macOS. Hay tablas de literales, funciones, instrucciones, líneas y un bloque adicional que requiere estudio. La carga de main.nut se confirmó con Squirrel 2.2.5 ARM64 después de ampliar campos serializados a 64 bits. `0x3D` y la semántica de enteros Mware siguen pendientes. El bloque SCRP posterior al bytecode se conserva en el original y se cuenta, pero todavía no se interpreta.
 
 Configuración local: 1024×576, UTF8, sonido XAudio2 y guardado en `<APPDATA>/Nitroplus/totono/1.00`. No se han encontrado saves dentro de esta instalación. No se han inspeccionado carpetas personales ajenas al proyecto.
 
@@ -80,7 +80,29 @@ Las particularidades con spoilers se documentarán en `SPOILER_TECHNICAL_NOTES.m
 - [NitroSharp](https://github.com/CommitteeOfZero/nitrosharp), MIT. Inspección y build local, sin código incorporado por ahora.
 - [nipa](https://github.com/Wilhansen/nipa), permiso de uso con atribución en nipa.c. Referencia NPA, no dependencia.
 - [MwareStuff](https://github.com/marcussacana/MwareStuff), Unlicense. Referencia de formato NPK3 y perfiles de compatibilidad.
-- [Squirrel](https://www.squirrel-lang.org/), consultar licencia de la versión que se incorpore. La VM 3.x actual no debe asumirse compatible con el perfil local.
+- [Squirrel](https://www.squirrel-lang.org/), 2.2.5 bajo licencia zlib. La VM 3.x actual no es compatible con este perfil.
 - [libnpengine](https://github.com/FGRE/libnpengine), LGPL-3.0. Evaluación de alcance, sin integración.
 
 No se descargan recursos del juego. Todo recurso analizado procede de esta instalación local. La implementación se basa en formatos, código abierto y llamadas observadas en scripts. No es un proceso clean-room formal con equipos separados.
+
+## Resultado ejecutable de esta etapa
+
+La aplicación `dist/YOU and ME and HER.app` contiene un ejecutable ARM64 nativo. Lee paquetes sin extracción masiva, carga `main.nut` en Squirrel y muestra un recurso de interfaz verificado del parche mediante AppKit. La imagen es una previsualización de diagnóstico. No se ha alcanzado el Milestone 1.
+
+La prueba de arranque ejecuta `main.nut`, importa N2Framework y llega a `CApp.nut`. Falla en `SQApp`, línea 21 del constructor, invocado desde la línea 677. La pila también señala N2Framework.init, línea 34, y main.nut, línea 73. Este resultado sustituye el bloqueo anterior en Import. No se registran clases vacías ni retornos falsos para avanzar.
+
+Siguiente cambio: estudiar los métodos que CApp usa sobre SQApp y su ciclo de actualización antes de implementar esa clase. La carga de Import en tabla raíz es el caso observado y probado; no cubre aún imports con otro entorno ni caché de módulos.
+
+Audio: muestras de sound.npk y voice.npk identificadas como Vorbis. Video: los 14 WMV usan WMV3 y WMAv2. No se ha probado AVFoundation ni integrado reproducción. FFmpeg ARM64 es un candidato para esos codecs, no una dependencia ya resuelta.
+
+Los tests son sintéticos y no contienen recursos propietarios. Validar el índice y los scripts no equivale a validar todo el contenido ni a demostrar que se puede completar el juego. Saves, estado narrativo, menús, audio y video quedan sin implementar.
+
+## Integridad de los gráficos y verificación final
+
+La comprobación completa del índice efectivo leyó 15,158 recursos, incluidas las sustituciones del parche. Pasaron 10,697 y fallaron 4,461. Todos los fallidos detectados tienen firma RIFF/WEBP, aunque sus nombres terminan en PNG, y sus hashes no coinciden con el índice. Este resultado explica el primer fallo de imagen en la interfaz. La extensión del nombre no basta para identificar su codec.
+
+El lector conserva el rechazo SHA-256. La ventana muestra el aviso y usa un recurso de interfaz del parche que sí pasa el hash. No corrige ni recifra el paquete local. Antes de usar los gráficos transformados en juego hay que establecer su procedencia y un perfil de validación correcto, o recuperar el paquete intacto de la copia legítima.
+
+Validación final: 20 tests sintéticos aprobados, build Release sin warnings, firma ad hoc verificada, `file` confirma Mach-O arm64 y `otool -L` sólo muestra bibliotecas del sistema macOS. Zstandard y Squirrel están enlazados estáticamente. Se probó la selección de carpeta, la visualización de un recurso con hash válido, el botón de arranque, el panel desplazable con la pila de error y el cierre de la aplicación. El proceso terminó al cerrar.
+
+Milestone 1 no alcanzado: no hay ejecución de diálogos ni clic para avanzar la historia. Milestones 2 y 3 tampoco están alcanzados. La base nativa y los diagnósticos son reproducibles; los bloqueos concretos son SQApp, opcode 0x3D, discrepancia de gráficos y los subsistemas aún no implementados.

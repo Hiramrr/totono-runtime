@@ -1,0 +1,83 @@
+# Cobertura de opcodes
+
+Inventario estructural de la instalación local. Incluye el NUT fuente compilado con Squirrel 2.2.5. Conteos de instrucciones, no de ejecuciones.
+
+| Opcode VM | Apariciones | Implementación |
+| --- | ---: | --- |
+| `AND` | 1008 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `APPENDARRAY` | 1961 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `ARITH` | 14325 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `BITW` | 12 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `BWNOT` | 1 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `CALL` | 121869 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `CLASS` | 130 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `CLONE` | 38 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `CLOSURE` | 6402 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `CMP` | 1246 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `COMPARITH` | 274 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `COMPARITHL` | 86 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `DLOAD` | 12716 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `DMOVE` | 3698 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `EQ` | 4433 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `EXISTS` | 423 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `FOREACH` | 514 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `GET` | 5681 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `GETK` | 56395 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `GETVARGV` | 417 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `INC` | 8 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `INCL` | 262 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `INSTANCEOF` | 232 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `JMP` | 5204 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `JNZ` | 7 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `JZ` | 9698 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LINE` | 712 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOAD` | 100446 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADBOOL` | 18350 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADFLOAT` | 1141 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADFREEVAR` | 583 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADINT` | 126027 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADNULLS` | 12276 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `LOADROOTTABLE` | 441 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `MOVE` | 12898 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NE` | 975 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NEG` | 2439 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NEWARRAY` | 966 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NEWSLOT` | 26050 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NEWSLOTA` | 8566 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NEWTABLE` | 4446 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `NOT` | 702 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `OR` | 976 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `PINC` | 146 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `PINCL` | 113 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `POPTRAP` | 6 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `POSTFOREACH` | 514 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `PREPCALL` | 781 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `PREPCALLK` | 121689 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `PUSHTRAP` | 6 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `RESUME` | 1 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `RETURN` | 10126 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `SET` | 7815 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `TAILCALL` | 834 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `THROW` | 12 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `TYPEOF` | 78 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+| `UNKNOWN_0x3D` | 17082 | No. Extensión Mware pendiente. |
+| `VARGC` | 63 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
+
+## APIs de la capa Mware
+
+| Llamada | Estado |
+| --- | --- |
+| `Import` | Parcial. Una ruta, ejecución en tabla raíz. Sin caché ni variantes de entorno. |
+| `GetScreenWidth` | Lee SCREEN_WIDTH de setting.ini. |
+| `GetScreenHeight` | Lee SCREEN_HEIGHT de setting.ini. |
+| `SQApp` | No implementada. Bloqueo actual del arranque. |
+| `Print` | Sin ejecución de diálogos. |
+| `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
+| `MusicStart` | No implementada. |
+| `SceneEnd` | No implementada. |
+
+La VM reconoce 61 valores del Squirrel original. La instalación utiliza los valores listados arriba, incluido `0x3D`, fuera de esa tabla. Reconocer una instrucción no garantiza la semántica de Mware ni sus APIs.
+
+El informe local contiene 2017 nombres distintos en PREPCALLK. No se incluyen los nombres completos aquí para evitar información narrativa innecesaria. Se generan con `./totono-tool scripts GAME`. Las llamadas PREPCALL dinámicas requieren ejecución o análisis adicional.
+
+Los tests cubren parsing, fuente compilada, importación, variables, ramas, closures, generadores, excepciones y fallos explícitos. No existe todavía un test de equivalencia por cada opcode ni por cada método del juego.

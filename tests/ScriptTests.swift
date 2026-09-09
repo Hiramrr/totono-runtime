@@ -20,6 +20,52 @@ func nutFixture(opcode: UInt8 = 0x13) -> Data {
     return data
 }
 final class ScriptTests: XCTestCase {
+    func testPersistentSessionResumesLocalsAndClosures() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local count = 7;
+        function add(x) { return x + 2; }
+        suspend();
+        count = add(count);
+        if (count != 9) throw "state lost";
+        suspend();
+        if (count != 9) throw "second resume lost state";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSessionFailureIsTerminalAndSessionsAreIsolated() throws {
+        let first = try ScriptSession(script: NutScript(Data("Shared <- 12; suspend(); throw \"terminal error\";".utf8)))
+        XCTAssertEqual(try first.step(), .suspended)
+        let second = try ScriptSession(script: NutScript(Data("if (\"Shared\" in getroottable()) throw \"shared root\";".utf8)))
+        XCTAssertEqual(try second.step(), .finished)
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try first.step()) { XCTAssertTrue(String(describing: $0).contains("terminal error")) }
+        }
+    }
+    func testChildThreadErrorRetainsItsLocation() throws {
+        let script = try NutScript(Data("function child() { throw \"child failure\"; } newthread(child).call();".utf8))
+        XCTAssertThrowsError(try script.probe(execute: true)) {
+            let error = String(describing: $0)
+            XCTAssertTrue(error.contains("child failure"), error)
+            XCTAssertTrue(error.contains("Function: child"), error)
+        }
+    }
+    func testSoundGroupsDeduplicateAndBelongToApp() throws {
+        try NutScript(Data("""
+        local app = SQApp("App");
+        for (local i = 0; i < 128; i++) app.defineSoundGroup("group" + i);
+        app.defineSoundGroup("group0");
+        local rejected = false;
+        try { app.defineSoundGroup("overflow"); } catch (e) { rejected = e == "Sound group limit reached"; }
+        if (!rejected) throw "missing sound group bound";
+        SQApp("App").defineSoundGroup("independent");
+        """.utf8)).probe(execute: true)
+        for argument in ["null", "12", "\"\"", "\"a\\x00\\x62\""] {
+            XCTAssertThrowsError(try NutScript(Data(("SQApp(\"App\").defineSoundGroup(" + argument + ");").utf8)).probe(execute: true), argument)
+        }
+    }
     func testSuspendedProbeDoesNotReportCompletion() throws {
         XCTAssertThrowsError(try NutScript(Data("suspend(); throw \"must not resume\";".utf8)).probe(execute: true)) {
             XCTAssertTrue(String(describing: $0).contains("Script suspended"))

@@ -74,7 +74,8 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `SQScene` | Estado de habilitación y tres escalas temporales. Sin renderizado. |
 | `SQAction1D` | Acciones de duración cero y tempo cero. Las acciones temporizadas fallan explícitamente. |
 | `IncludeFile` | Una ruta verificada, ejecución en tabla raíz. |
-| `SQApp.defineSoundGroup` | Pendiente. Bloqueo actual del arranque. |
+| `SQApp.defineSoundGroup` | Registro acotado de nombres por instancia, sin duplicados. Sin reproducción ni volumen. |
+| `SQProcess` | Pendiente. Bloquea boot.nut, línea 70, tras reanudar la VM. |
 | `Print` | Sin ejecución de diálogos. |
 | `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
 | `MusicStart` | No implementada. |
@@ -89,3 +90,5 @@ Los tests cubren parsing, fuente compilada, importación, variables, ramas, clos
 El lector valida también los dos índices de literales de DLOAD. Los 546 valores del bloque de constantes SCRP se leen por separado y no alteran los conteos de opcodes originales.
 
 La VM detiene con una excepción la ejecución de opcodes desconocidos. Permite cargar funciones que los contienen si aún no se ejecutan. Esto no implementa 0x3D, ni lo sustituye por MOVE u otra instrucción. Los errores incluyen fuente y función en la pila, offset relativo a la función y operandos.
+
+ScriptSession permite suspensión y reanudación explícita de la VM. Los subhilos heredan el contexto de callbacks de la sesión y conservan su ubicación en los errores. La sesión queda terminal después de un error o terminación. No es todavía un scheduler de frames ni una implementación del estado narrativo persistente.

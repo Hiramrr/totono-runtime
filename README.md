@@ -2,7 +2,7 @@
 
 Runtime nativo en desarrollo para usar una instalación local de YOU and ME and HER. Esta versión lee NPK3, analiza NUT/SCRP, carga Squirrel y abre una ventana de diagnóstico con un recurso gráfico del juego. **Todavía no permite jugar.**
 
-La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque supera CApp y CScene, carga los módulos incluidos y se detiene en `sys_val_product.nut` porque falta `SQApp.defineSoundGroup`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
+La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque completa la inicialización del framework y se suspende. Al reanudar la misma VM llega a `boot.nut`, línea 70, y se detiene porque falta `SQProcess`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
 
 ## Compilar y abrir
 
@@ -33,6 +33,7 @@ La aplicación lee los recursos locales sin copiarlos. La imagen es una previsua
 ./totono-tool disassemble "/ruta/al/juego" media/script/framework/app/capp.nut > .local/capp-disassembly.txt
 ./totono-tool --probe-script "/ruta/al/juego"
 ./totono-tool --boot "/ruta/al/juego"
+./totono-tool --boot-steps "/ruta/al/juego" 10
 ./totono-tool --validate-game "/ruta/al/juego"
 ```
 
@@ -52,7 +53,9 @@ La aplicación lee los recursos locales sin copiarlos. La imagen es una previsua
 - `SQApp` implementa el constructor y el registro de fuentes del arranque con Core Text. Usa Hiragino Sans como sustituto explícito de MS PGothic. No reproduce sus métricas ni renderiza diálogos todavía.
 - `SQScene` conserva habilitación y escalas temporales. `SQAction1D` resuelve acciones inmediatas; rechaza duraciones distintas de cero y tempo distinto de cero. No hay renderizado de escena ni reloj de actualización todavía.
 - `IncludeFile` comparte la lectura verificada y ejecución en tabla raíz de `Import`. No se ha demostrado equivalencia de otras variantes de entorno o caché.
-- Falta implementar el opcode Mware `0x3D`, las acciones temporizadas, los grupos de sonido y los demás métodos de `SQApp`.
+- `SQApp.defineSoundGroup` registra nombres por instancia y evita duplicados. Todavía no reproduce audio ni aplica volumen.
+- `ScriptSession` conserva variables, closures y subhilos entre suspensiones. La ventana permite reanudar manualmente; no hay reloj de frames todavía.
+- Falta implementar el opcode Mware `0x3D`, `SQProcess`, las acciones temporizadas y los demás métodos de `SQApp`.
 - Audio, video, saves y menús aún no están implementados. Se confirmaron Ogg Vorbis y videos WMV3 con audio WMAv2.
 - Recursos de hasta 256 MiB en memoria por lectura. No hay streaming multimedia todavía.
 - La VM usa enteros de 64 bits; queda estudiar desbordamientos y conversiones que el juego espere de 32 bits.
@@ -63,7 +66,7 @@ El [plan](docs/PORTING_PLAN.md), las [dependencias](docs/DEPENDENCIES.md) y la [
 
 ## Resultado de las pruebas locales
 
-28 tests sintéticos pasan. El inventario de 1,459 scripts termina sin errores e incluye 546 constantes SCRP. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
+32 tests sintéticos pasan. El inventario de 1,459 scripts termina sin errores e incluye 546 constantes SCRP. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
 
 Para avanzar hacia la escena inicial hace falta implementar escenas y temporización, además de resolver esta discrepancia de los gráficos. Una copia intacta del paquete de la instalación legítima permitiría distinguir el contenido original del transformado. No se descargan recursos del juego.
 
@@ -71,4 +74,6 @@ Para avanzar hacia la escena inicial hace falta implementar escenas y temporizac
 
 `disassemble` muestra funciones, líneas, offsets, operandos y cadenas usadas por LOAD, DLOAD, GETK y PREPCALLK. No reconstruye código fuente. Su salida puede contener texto del juego y debe guardarse en `.local/`.
 
-El error de opcode incluye un offset en bytes relativo a la función ejecutada. `disassemble` muestra el offset dentro del recurso original. Una VM suspendida tampoco se anuncia como ejecución completa; falta conservarla y reanudarla entre frames.
+El error de opcode incluye un offset en bytes relativo a la función ejecutada. `disassemble` muestra el offset dentro del recurso original. Una VM suspendida tampoco se anuncia como ejecución completa. `--boot` hace una sola prueba; `--boot-steps` conserva la sesión y avanza hasta COUNT suspensiones, con límite de 1 a 1000. Devuelve error si agota ese límite sin terminar. Son pasos de ejecución, no frames temporizados.
+
+En la ventana, "Probar script inicial" crea una sesión nueva. "Reanudar script" continúa esa sesión y se deshabilita al terminar o fallar. Seleccionar otra carpeta descarta la sesión anterior.

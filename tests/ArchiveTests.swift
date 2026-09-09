@@ -89,6 +89,22 @@ final class ArchiveTests: XCTestCase {
         if (GetScreenWidth() != 1024 || GetScreenHeight() != 576) { throw "wrong dimensions"; }
         """.utf8)).probe(execute: true, files: files)
         XCTAssertThrowsError(try files.read("../setting.ini"))
+        let session = try ScriptSession(script: NutScript(Data("""
+        suspend();
+        local child = newthread(function() {
+            Import("media/script/imported.nut");
+            if (GetScreenWidth() != 1024) throw "child lost native context";
+            suspend();
+            IncludeFile("media/script/imported.nut");
+        });
+        child.call();
+        suspend();
+        child.wakeup();
+        if (Answer != 43) throw "resumed import failed";
+        """.utf8)), files: files)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
     }
     func testSCRPConstantsImportOriginalValuesAndRejectMalformedTrailers() throws {
         var data = Data(nutFixture().dropLast(4))

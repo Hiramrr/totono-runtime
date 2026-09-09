@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let status = NSTextView(frame: NSRect(x: 0, y: 0, width: 992, height: 120))
     var resourceWarning = ""
     var game: GameFiles?
+    var session: ScriptSession?
+    let resume = NSButton()
     init(arguments: [String]) { self.arguments = arguments }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu(), appMenu = NSMenuItem()
@@ -32,7 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.textColor = .labelColor; status.font = .systemFont(ofSize: 16)
         let choose = NSButton(title: "Seleccionar carpeta", target: self, action: #selector(selectGame))
         let probe = NSButton(title: "Probar script inicial", target: self, action: #selector(probeBoot))
-        let row = NSStackView(views: [choose, probe]); row.spacing = 12
+        resume.title = "Reanudar script"; resume.target = self; resume.action = #selector(resumeBoot); resume.isEnabled = false
+        let row = NSStackView(views: [choose, probe, resume]); row.spacing = 12
         let stack = NSStackView(views: [picture, statusScroll, row]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         content.addSubview(stack); stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16), stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16), stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16), stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16), picture.widthAnchor.constraint(equalTo: stack.widthAnchor), picture.heightAnchor.constraint(greaterThanOrEqualToConstant: 220), statusScroll.widthAnchor.constraint(equalTo: stack.widthAnchor), statusScroll.heightAnchor.constraint(equalToConstant: 120)])
@@ -48,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func load(_ url: URL) {
+        session = nil; resume.isEnabled = false
         resourceWarning = ""
         do {
             let files = try GameFiles(root: url); try files.validate(); game = files
@@ -74,8 +78,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func probeBoot() {
         guard let game else { return }
-        do { try NutScript(game.read("media/script/main.nut")).probe(execute: true, files: game); status.string = "Script ejecutado. La compatibilidad del juego sigue en desarrollo." }
+        session = nil; resume.isEnabled = false
+        do {
+            session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
+            resumeBoot()
+        }
         catch { status.string = resourceWarning + String(describing: error); if arguments.contains("--debug") { FileHandle.standardError.write(Data("\(error)\n".utf8)) } }
+    }
+    @objc func resumeBoot() {
+        guard let session else { return }
+        do {
+            let state = try session.step()
+            resume.isEnabled = state == .suspended
+            status.string = resourceWarning + (state == .suspended ? "Script suspendido. Puedes reanudar la misma VM. Esta prueba aún no reproduce la partida." : "Script terminado. La compatibilidad del juego sigue en desarrollo.")
+        } catch {
+            resume.isEnabled = false
+            status.string = resourceWarning + String(describing: error)
+            if arguments.contains("--debug") { FileHandle.standardError.write(Data("\(error)\n".utf8)) }
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

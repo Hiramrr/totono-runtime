@@ -310,6 +310,8 @@ bool SQVM::Init(SQVM *friendvm, SQInteger stacksize)
 	else {
 		_roottable = friendvm->_roottable;
 		_errorhandler = friendvm->_errorhandler;
+		// Totono callbacks in child threads share the owning session context.
+		_foreignptr = friendvm->_foreignptr;
 		_debughook = friendvm->_debughook;
 	}
 	

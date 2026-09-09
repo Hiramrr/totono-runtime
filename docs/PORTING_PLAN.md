@@ -140,3 +140,17 @@ Se examinó 0x3D en CNutStateButton. Aparece dentro de concatenaciones, pero eso
 Validación: 28 tests sintéticos aprobados. Cubren acciones inmediatas, aislamiento del estado, rechazo de entradas no admitidas, carga de funciones desconocidas sin llamarlas, fallo al ejecutarlas, IncludeFile y suspensión. Build Release ARM64 y firma ad hoc verificados. Logs en `.local/tests-scene.log`, `.local/build-scene.log` y `.local/boot-scene.log`.
 
 El siguiente tramo del arranque pide definir grupos de sonido. Antes de dar por implementado ese método hay que estudiar qué devuelve y cómo se relaciona con volumen, reproducción y configuración. Siguen pendientes el scheduler, gráficos, audio, guardados y los recursos WebP cuyo hash no coincide.
+
+## Continuación con VM persistente
+
+El framework completa su inicialización y main.nut se suspende de forma normal. La misma VM puede reanudarse. El segundo paso ejecuta el script de arranque hasta boot.nut, línea 70, donde CreateProcess necesita SQProcess. La pila ahora conserva CNutProcess.nut, línea 11, CNutManager.nut, línea 99, CCommand.nut, línea 1145, boot.nut, línea 70, y CScript.run, línea 34. No se ha alcanzado el Milestone 1.
+
+SQApp.defineSoundGroup registra nombres en un conjunto propio de la instancia. Rechaza nombres vacíos, NUL y tamaños excesivos; limita a 128 grupos distintos y permite volver a registrar uno existente. El recorrido observado no utiliza su retorno. No se implementó un identificador de retorno hipotético ni reproducción o volumen. Los grupos aún no están conectados a un mezclador.
+
+TNSession y ScriptSession conservan VM, variables, closures, fuentes y contexto de lectura hasta su cierre. Cada step ejecuta hasta suspensión, fallo o terminación. Una sesión fallida no vuelve a ejecutarse; una terminada no reinicia el script. La interfaz puede iniciar una prueba nueva y reanudarla con un botón separado. Cambiar de carpeta descarta la sesión. El CLI `--boot-steps GAME COUNT` hace lo mismo con un máximo de pasos y no anuncia finalización si sólo agota el límite. Un paso no representa una duración real, ni ejecuta un scheduler de audio o gráficos.
+
+Al probar la reanudación se detectó que los subhilos de Squirrel no heredaban el puntero al contexto usado por los callbacks del port. Se corrigió su herencia y se activó el informe de errores antes de desmontar la pila del subhilo. Los tests ejercitan Import, IncludeFile y GetScreenWidth dentro de un subhilo antes y después de suspend. El contexto vive hasta después del cierre de la VM.
+
+Validación: 32 tests sintéticos aprobados; build Release ARM64 sin warnings, firma ad hoc verificada y dependencias del sistema. Prueba visual de inicio, habilitación de Reanudar, continuación hasta SQProcess, deshabilitación tras error y cierre con salida 0. No se modificaron recursos originales. Logs en `.local/tests-session.log`, `.local/build-session.log` y `.local/boot-session.log`.
+
+Se estudió CNutProcess. El gestor de scripts ya implementa buena parte de start, stop, pause y resume mediante subhilos. SQProcess también aparece a través de getSQClass, por lo que falta estudiar los métodos heredados de CNutBase antes de definir su representación nativa. No se registró una clase vacía para pasar el constructor. Siguen pendientes el reloj de frames, los consumidores gráficos y de audio, y los hashes de los recursos WebP.

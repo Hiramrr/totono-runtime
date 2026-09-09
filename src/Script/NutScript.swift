@@ -196,6 +196,34 @@ public final class NutScript {
     }
 }
 
+/// A diagnostic session, advanced explicitly to the next suspension. No frame clock yet.
+public final class ScriptSession {
+    public enum State { case suspended, finished }
+    private let handle: OpaquePointer
+    private let loader: ScriptLoader?
+    public init(script: NutScript, files: GameFiles? = nil) throws {
+        let loader = files.map { ScriptLoader(files: $0) }
+        self.loader = loader
+        let resolution = try files?.screenSize() ?? (0, 0)
+        let context = loader.map { Unmanaged.passUnretained($0).toOpaque() }
+        var error = [CChar](repeating: 0, count: 16384)
+        let data = script.nativeClosure
+        guard let vm = data.withUnsafeBytes({ tn_session_open($0.bindMemory(to: UInt8.self).baseAddress, data.count, resolution.0, resolution.1, loader == nil ? nil : loadScript, context, &error, error.count) }) else {
+            throw PortError("Squirrel session load failed\n" + String(cString: error))
+        }
+        handle = vm
+    }
+    deinit { tn_session_close(handle); withExtendedLifetime(loader) {} }
+    public func step() throws -> State {
+        var error = [CChar](repeating: 0, count: 16384)
+        switch tn_session_step(handle, &error, error.count) {
+        case 0: return .finished
+        case 2: return .suspended
+        default: throw PortError("Squirrel execution failed\n" + String(cString: error))
+        }
+    }
+}
+
 private final class ScriptLoader {
     let files: GameFiles
     init(files: GameFiles) { self.files = files }

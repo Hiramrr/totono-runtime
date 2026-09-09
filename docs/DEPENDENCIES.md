@@ -17,6 +17,7 @@ Las fuentes modificadas tienen un comentario al principio. Cambios sobre Squirre
 - Incluir `math.h` antes de definir la macro interna `type`, que entra en conflicto con libc++ moderna.
 - Sustituir formatos `sprintf` y `vsprintf` por versiones acotadas. Dimensionar el buffer de errores antes de formatear.
 - Corregir los formatos de enteros y punteros para LP64.
+- Heredar el contexto del runtime en los subhilos y emitir sus errores antes de perder la pila en thread.call.
 - Añadir un caso de error a la ejecución de opcodes desconocidos, con operandos y offset relativo a la función. El switch original no tenía caso por defecto.
 - Corregir el condicional duplicado de `sq_rawdeleteslot`, según el comportamiento de la implementación oficial posterior.
 

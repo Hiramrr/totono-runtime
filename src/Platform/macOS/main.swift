@@ -9,7 +9,7 @@ func json(_ value: Any) throws {
 func cli(_ args: [String]) throws -> Bool {
     guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
     if command == "--help" {
-        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
+        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
     }
     guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
     let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true))
@@ -48,6 +48,15 @@ func cli(_ args: [String]) throws -> Bool {
     case "read":
         guard args.count == 3 else { throw PortError("read requires a virtual path") }
         FileHandle.standardOutput.write(try game.read(args[2]))
+    case "--boot-steps":
+        guard args.count == 3, let count = Int(args[2]), (1...1000).contains(count) else { throw PortError("--boot-steps requires a step count from 1 to 1000") }
+        let session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
+        for step in 1...count {
+            let state = try session.step()
+            FileHandle.standardOutput.write(Data("Step \(step): \(state)\n".utf8))
+            if state == .finished { return true }
+        }
+        throw PortError("Step limit reached with the script suspended; this is not completion")
     case "--probe-script", "--boot":
         let path = args.count > 2 ? args[2] : "media/script/main.nut"
         let script = try NutScript(game.read(path)); try script.probe(execute: command == "--boot", files: command == "--boot" ? game : nil)

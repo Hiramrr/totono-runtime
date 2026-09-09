@@ -18,6 +18,7 @@ SQRESULT tn_register_scene(HSQUIRRELVM vm);
 static char appTag;
 struct AppState {
     std::map<std::string, CTFontRef> fonts;
+    std::set<std::string> soundGroups;
     ~AppState() { for (const auto &entry : fonts) CFRelease(entry.second); }
 };
 static SQInteger releaseApp(SQUserPointer pointer, SQInteger) { delete static_cast<AppState *>(pointer); return 0; }
@@ -61,11 +62,24 @@ static SQInteger loadSystemFont(HSQUIRRELVM vm) {
     else { app->fonts.emplace(alias, font); }
     return 0;
 }
+static SQInteger defineSoundGroup(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    const SQChar *name = nullptr;
+    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer ||
+        SQ_FAILED(sq_getstring(vm, 2, &name)) || sq_getsize(vm, 2) < 1 || sq_getsize(vm, 2) > 256 ||
+        strlen(name) != (size_t)sq_getsize(vm, 2))
+        return sq_throwerror(vm, "SQApp.defineSoundGroup expects a name of 1 to 256 bytes without NUL");
+    auto &groups = static_cast<AppState *>(pointer)->soundGroups;
+    if (groups.size() >= 128 && !groups.count(name)) return sq_throwerror(vm, "Sound group limit reached");
+    groups.insert(name);
+    return 0;
+}
 static void registerApp(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQApp", -1); sq_newclass(vm, SQFalse);
     sq_settypetag(vm, -1, &appTag);
     sq_pushstring(vm, "constructor", -1); sq_newclosure(vm, appConstructor, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "loadSystemFont", -1); sq_newclosure(vm, loadSystemFont, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "defineSoundGroup", -1); sq_newclosure(vm, defineSoundGroup, 0); sq_newslot(vm, -3, SQFalse);
     sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
 }
 
@@ -146,11 +160,32 @@ uint8_t *tn_compile(const uint8_t *data, size_t size, size_t *compiled_size, cha
 }
 static SQInteger screenWidth(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->width); return 1; }
 static SQInteger screenHeight(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->height); return 1; }
-int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *user, char *error, size_t capacity) {
-    HSQUIRRELVM vm = sq_open(1024);
-    Context context {{}, loader, user, {}, width, height};
-    std::string &message = context.message;
-    sq_setforeignptr(vm, &context);
+struct TNSession {
+    HSQUIRRELVM vm;
+    Context context;
+    bool started = false;
+    bool finished = false;
+    bool failed = false;
+};
+static void sessionError(TNSession *session, char *error, size_t capacity) {
+    auto &message = session->context.message;
+    if (message.empty()) {
+        sq_getlasterror(session->vm); const SQChar *detail = nullptr;
+        if (SQ_SUCCEEDED(sq_getstring(session->vm, -1, &detail))) message = detail;
+        else message = "Squirrel load or execution failed";
+        sq_pop(session->vm, 1);
+    }
+    if (capacity) { strncpy(error, message.c_str(), capacity - 1); error[capacity - 1] = 0; }
+}
+void tn_session_close(TNSession *session) {
+    if (session) { sq_close(session->vm); delete session; }
+}
+TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int height, TNLoadScript loader, void *user, char *error, size_t capacity) {
+    auto *session = new TNSession;
+    session->vm = sq_open(1024);
+    session->context = Context {{}, loader, user, {}, width, height};
+    HSQUIRRELVM vm = session->vm;
+    sq_setforeignptr(vm, &session->context);
     sq_setcompilererrorhandler(vm, compileError);
     sq_newclosure(vm, reportError, 0); sq_seterrorhandler(vm);
     registerApp(vm);
@@ -162,17 +197,33 @@ int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int he
     }
     Input input {data, size, 0};
     SQRESULT result = tn_register_scene(vm);
-    if (SQ_SUCCEEDED(result)) result = loadScriptPayload(vm, input, execute != 0);
-    if (SQ_SUCCEEDED(result) && execute) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
-    if (SQ_SUCCEEDED(result) && execute && sq_getvmstate(vm) == SQ_VMSTATE_SUSPENDED) {
-        message = "Script suspended; persistent VM and frame scheduling are not implemented in this diagnostic probe";
-        result = SQ_ERROR;
+    if (SQ_SUCCEEDED(result)) result = loadScriptPayload(vm, input, true);
+    if (SQ_FAILED(result)) { sessionError(session, error, capacity); tn_session_close(session); return nullptr; }
+    return session;
+}
+int tn_session_step(TNSession *session, char *error, size_t capacity) {
+    if (session->failed) { sessionError(session, error, capacity); return 1; }
+    if (session->finished) return 0;
+    HSQUIRRELVM vm = session->vm;
+    session->context.message.clear();
+    SQRESULT result;
+    if (!session->started) {
+        session->started = true;
+        sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue);
+    } else { result = sq_wakeupvm(vm, SQFalse, SQFalse, SQTrue, SQFalse); }
+    if (SQ_FAILED(result)) { session->failed = true; sessionError(session, error, capacity); return 1; }
+    if (sq_getvmstate(vm) == SQ_VMSTATE_SUSPENDED) return 2;
+    session->finished = true;
+    return 0;
+}
+int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *user, char *error, size_t capacity) {
+    TNSession *session = tn_session_open(data, size, width, height, loader, user, error, capacity);
+    if (!session) return 1;
+    int result = execute ? tn_session_step(session, error, capacity) : 0;
+    if (result == 2) {
+        session->context.message = "Script suspended; use a persistent ScriptSession to resume";
+        sessionError(session, error, capacity); result = 1;
     }
-    if (SQ_FAILED(result) && message.empty()) {
-        sq_getlasterror(vm); const SQChar *detail = nullptr;
-        if (SQ_SUCCEEDED(sq_getstring(vm, -1, &detail))) message = detail;
-        else message = "Squirrel load or execution failed";
-    }
-    if (capacity) { strncpy(error, message.c_str(), capacity - 1); error[capacity - 1] = 0; }
-    sq_close(vm); return SQ_SUCCEEDED(result) ? 0 : 1;
+    tn_session_close(session);
+    return result;
 }

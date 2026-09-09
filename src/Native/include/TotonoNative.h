@@ -12,6 +12,11 @@ void tn_sha256(const uint8_t *data, size_t size, uint8_t *out);
 typedef uint8_t *(*TNLoadScript)(void *context, const char *path, size_t *size, char *error, size_t capacity);
 uint8_t *tn_compile(const uint8_t *data, size_t size, size_t *compiled_size, char *error, size_t capacity);
 void tn_free(void *pointer);
+typedef struct TNSession TNSession;
+TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
+// 0 finished, 1 failed, 2 suspended. Use and destroy on the creating thread.
+int tn_session_step(TNSession *session, char *error, size_t capacity);
+void tn_session_close(TNSession *session);
 int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
 #ifdef __cplusplus
 }

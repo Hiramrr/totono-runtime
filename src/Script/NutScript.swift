@@ -201,7 +201,9 @@ public final class ScriptSession {
     public enum State { case suspended, finished }
     private let handle: OpaquePointer
     private let loader: ScriptLoader?
-    public init(script: NutScript, files: GameFiles? = nil) throws {
+    public init(script: NutScript, files: GameFiles? = nil, saveRoot: URL? = nil) throws {
+        let root = saveRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Totono/Save", isDirectory: true)
+        guard root.isFileURL, !root.path.contains("\0") else { throw PortError("Save root must be a local file URL without NUL") }
         let loader = files.map { ScriptLoader(files: $0) }
         self.loader = loader
         let resolution = try files?.screenSize() ?? (0, 0)
@@ -212,8 +214,10 @@ public final class ScriptSession {
             throw PortError("Squirrel session load failed\n" + String(cString: error))
         }
         handle = vm
+        root.standardizedFileURL.path.withCString { tn_session_set_save_root(vm, $0) }
     }
     deinit { tn_session_close(handle); withExtendedLifetime(loader) {} }
+    public var windowTitle: String { String(cString: tn_session_window_title(handle)) }
     public func step() throws -> State {
         var error = [CChar](repeating: 0, count: 16384)
         switch tn_session_step(handle, &error, error.count) {

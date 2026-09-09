@@ -75,7 +75,11 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `SQAction1D` | Acciones de duración cero y tempo cero. Las acciones temporizadas fallan explícitamente. |
 | `IncludeFile` | Una ruta verificada, ejecución en tabla raíz. |
 | `SQApp.defineSoundGroup` | Registro acotado de nombres por instancia, sin duplicados. Sin reproducción ni volumen. |
-| `SQProcess` | Pendiente. Bloquea boot.nut, línea 70, tras reanudar la VM. |
+| `SQProcess` | Nombre, setLock y setDisused con flags enteros 0/1. El gestor del juego controla los subhilos. |
+| `SQFile` | Pendiente. Bloquea CheckGlobalVars, sys_function.nut, línea 275. |
+| `SQApp.getMilliTime` | Milisegundos monotónicos desde la creación de la instancia. |
+| `SQApp.getProductName`, `setWindowTitle` | Nombre de la edición local y título por sesión, aplicado por AppKit después de cada paso. |
+| `GetSavePathRoot` | Ruta propia configurable en ScriptSession. No implica soporte de lectura ni escritura de partidas. |
 | `Print` | Sin ejecución de diálogos. |
 | `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
 | `MusicStart` | No implementada. |

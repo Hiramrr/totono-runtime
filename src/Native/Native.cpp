@@ -12,11 +12,13 @@
 #include <CoreText/CoreText.h>
 #include <map>
 #include <new>
+#include <chrono>
 
 SQRESULT tn_register_scene(HSQUIRRELVM vm);
 
 static char appTag;
 struct AppState {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     std::map<std::string, CTFontRef> fonts;
     std::set<std::string> soundGroups;
     ~AppState() { for (const auto &entry : fonts) CFRelease(entry.second); }
@@ -74,12 +76,31 @@ static SQInteger defineSoundGroup(HSQUIRRELVM vm) {
     groups.insert(name);
     return 0;
 }
+static SQInteger getMilliTime(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    if (sq_gettop(vm) != 1 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer)
+        return sq_throwerror(vm, "SQApp.getMilliTime expects an initialized app and no arguments");
+    auto elapsed = std::chrono::steady_clock::now() - static_cast<AppState *>(pointer)->started;
+    sq_pushinteger(vm, std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+    return 1;
+}
+static SQInteger getProductName(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    if (sq_gettop(vm) != 1 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer)
+        return sq_throwerror(vm, "SQApp.getProductName expects an initialized app and no arguments");
+    // ProductName in the supported edition's executable VERSIONINFO.
+    sq_pushstring(vm, "You and Me and Her: A Love Story", -1); return 1;
+}
+static SQInteger setWindowTitle(HSQUIRRELVM vm);
 static void registerApp(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQApp", -1); sq_newclass(vm, SQFalse);
     sq_settypetag(vm, -1, &appTag);
     sq_pushstring(vm, "constructor", -1); sq_newclosure(vm, appConstructor, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "loadSystemFont", -1); sq_newclosure(vm, loadSystemFont, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "defineSoundGroup", -1); sq_newclosure(vm, defineSoundGroup, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "getMilliTime", -1); sq_newclosure(vm, getMilliTime, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "getProductName", -1); sq_newclosure(vm, getProductName, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "setWindowTitle", -1); sq_newclosure(vm, setWindowTitle, 0); sq_newslot(vm, -3, SQFalse);
     sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
 }
 
@@ -91,7 +112,15 @@ int tn_zstd(const uint8_t *data, size_t size, uint8_t *out, size_t out_size) {
     return ZSTD_isError(n) || n != out_size ? -1 : 0;
 }
 void tn_sha256(const uint8_t *data, size_t size, uint8_t *out) { CC_SHA256(data, (CC_LONG)size, out); }
-struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; };
+struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; };
+static SQInteger setWindowTitle(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr; const SQChar *title = nullptr;
+    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer ||
+        SQ_FAILED(sq_getstring(vm, 2, &title)) || sq_getsize(vm, 2) > 4096 || strlen(title) != (size_t)sq_getsize(vm, 2))
+        return sq_throwerror(vm, "SQApp.setWindowTitle expects a title of at most 4096 bytes without NUL");
+    static_cast<Context *>(sq_getforeignptr(vm))->windowTitle = title;
+    sq_pushinteger(vm, 0); return 1;
+}
 struct Input { const uint8_t *p; size_t size; size_t offset; };
 static SQInteger readClosure(SQUserPointer ptr, SQUserPointer out, SQInteger count) {
     Input *in = static_cast<Input *>(ptr);
@@ -158,6 +187,11 @@ uint8_t *tn_compile(const uint8_t *data, size_t size, size_t *compiled_size, cha
     if (capacity) { strncpy(error, context.message.c_str(), capacity - 1); error[capacity - 1] = 0; }
     sq_close(vm); return bytes;
 }
+static SQInteger getSavePathRoot(HSQUIRRELVM vm) {
+    auto &root = static_cast<Context *>(sq_getforeignptr(vm))->saveRoot;
+    if (sq_gettop(vm) != 1 || root.empty()) return sq_throwerror(vm, "Save root is not configured or arguments were supplied");
+    sq_pushstring(vm, root.c_str(), root.size()); return 1;
+}
 static SQInteger screenWidth(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->width); return 1; }
 static SQInteger screenHeight(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->height); return 1; }
 struct TNSession {
@@ -189,6 +223,7 @@ TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int heig
     sq_setcompilererrorhandler(vm, compileError);
     sq_newclosure(vm, reportError, 0); sq_seterrorhandler(vm);
     registerApp(vm);
+    sq_pushroottable(vm); sq_pushstring(vm, "GetSavePathRoot", -1); sq_newclosure(vm, getSavePathRoot, 0); sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
     if (loader) {
         sq_pushroottable(vm); sq_pushstring(vm, "Import", -1); sq_newclosure(vm, importScript, 0); sq_newslot(vm, -3, SQFalse);
         sq_pushstring(vm, "IncludeFile", -1); sq_newclosure(vm, importScript, 0); sq_newslot(vm, -3, SQFalse);
@@ -200,6 +235,10 @@ TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int heig
     if (SQ_SUCCEEDED(result)) result = loadScriptPayload(vm, input, true);
     if (SQ_FAILED(result)) { sessionError(session, error, capacity); tn_session_close(session); return nullptr; }
     return session;
+}
+const char *tn_session_window_title(TNSession *session) { return session->context.windowTitle.c_str(); }
+void tn_session_set_save_root(TNSession *session, const char *path) {
+    session->context.saveRoot = path;
 }
 int tn_session_step(TNSession *session, char *error, size_t capacity) {
     if (session->failed) { sessionError(session, error, capacity); return 1; }

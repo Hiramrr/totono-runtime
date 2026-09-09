@@ -11,6 +11,24 @@ function _totonoFiniteNumber(value) {
         throw "Expected a finite number";
     return value.tofloat();
 }
+class SQProcess {
+    _name = null;
+    _locked = false;
+    _disused = false;
+    constructor(name) {
+        if (typeof name != "string" || name.len() == 0 || name.len() > 256)
+            throw "SQProcess expects a nonempty name of at most 256 bytes";
+        _name = name;
+    }
+    function setLock(value) {
+        if (typeof value != "integer" || (value != 0 && value != 1)) throw "SQProcess.setLock expects 0 or 1";
+        _locked = value != 0;
+    }
+    function setDisused(value) {
+        if (typeof value != "integer" || (value != 0 && value != 1)) throw "SQProcess.setDisused expects 0 or 1";
+        _disused = value != 0;
+    }
+}
 class SQScene {
     _enabled = true;
     _timeScale = 1.0;
@@ -44,6 +62,7 @@ class SQAction1D {
     _now = 0.0;
     _initialized = false;
     _timeScale = 1.0;
+    _power = 1.0;
     constructor(name) {
         if (typeof name != "string" || name.len() == 0 || name.len() > 256)
             throw "SQAction1D expects a nonempty name of at most 256 bytes";
@@ -61,9 +80,14 @@ class SQAction1D {
     }
     function getNow() {
         if (!_initialized) throw "SQAction1D has no action";
+        return _now * _power;
+    }
+    function getNowNoPower() {
+        if (!_initialized) throw "SQAction1D has no action";
         return _now;
     }
-    function getNowNoPower() { return getNow(); }
+    function setPower(value) { _power = _totonoFiniteNumber(value); }
+    function getPower() { return _power; }
     function isActive() { return false; }
     function getTimer() { return 0; }
     function getActionTime() { return 0; }

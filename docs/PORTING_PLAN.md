@@ -154,3 +154,14 @@ Al probar la reanudación se detectó que los subhilos de Squirrel no heredaban 
 Validación: 32 tests sintéticos aprobados; build Release ARM64 sin warnings, firma ad hoc verificada y dependencias del sistema. Prueba visual de inicio, habilitación de Reanudar, continuación hasta SQProcess, deshabilitación tras error y cierre con salida 0. No se modificaron recursos originales. Logs en `.local/tests-session.log`, `.local/build-session.log` y `.local/boot-session.log`.
 
 Se estudió CNutProcess. El gestor de scripts ya implementa buena parte de start, stop, pause y resume mediante subhilos. SQProcess también aparece a través de getSQClass, por lo que falta estudiar los métodos heredados de CNutBase antes de definir su representación nativa. No se registró una clase vacía para pasar el constructor. Siguen pendientes el reloj de frames, los consumidores gráficos y de audio, y los hashes de los recursos WebP.
+
+
+### Continuación del arranque y funciones de plataforma
+
+SQProcess conserva identidad y flags setLock/setDisused utilizados por CNutBase. SQAction1D añade el factor setPower/getPower y conserva getNowNoPower sin escalar. La temporización de acciones sigue pendiente.
+
+SQApp expone milisegundos monotónicos, el ProductName observado en VERSIONINFO del ejecutable local y un título de ventana por sesión. AppKit aplica el título tras cada paso, también cuando aparece un error. GetSavePathRoot devuelve Application Support/Totono/Save, sin crear archivos. Los tests pueden elegir una raíz temporal.
+
+El arranque completa InitGlobalVars y se detiene en SQFile, llamado desde CheckGlobalVars en sys_function.nut, línea 275, y boot.nut, línea 94. Ese flujo lee common/val.npf y admite variantes de apertura. Hay que estudiar el formato antes de implementar persistencia. No se devuelve éxito ficticio ni se sustituye la partida por valores vacíos.
+
+34 tests pasan. La prueba adicional comprueba reloj entre suspensiones, título, aislamiento de flags y potencia de acciones. Los registros de esta etapa quedan en .local/tests-platform.log, .local/build-platform.log y .local/boot-platform.log. El Milestone 1 continúa pendiente.

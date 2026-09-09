@@ -2,7 +2,7 @@
 
 Runtime nativo en desarrollo para usar una instalación local de YOU and ME and HER. Esta versión lee NPK3, analiza NUT/SCRP, carga Squirrel y abre una ventana de diagnóstico con un recurso gráfico del juego. **Todavía no permite jugar.**
 
-La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque completa la inicialización del framework y se suspende. Al reanudar la misma VM llega a `boot.nut`, línea 70, y se detiene porque falta `SQProcess`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
+La instalación estudiada usa Mware, no el N2System/NPA que espera NitroSharp. El arranque completa la inicialización del framework y se suspende. Al reanudar la misma VM completa `InitGlobalVars` y se detiene en `CheckGlobalVars` porque falta `SQFile`. El Milestone 1 sigue pendiente: aún no hay diálogos ejecutados ni avance de la historia mediante clic.
 
 ## Compilar y abrir
 
@@ -55,7 +55,10 @@ La aplicación lee los recursos locales sin copiarlos. La imagen es una previsua
 - `IncludeFile` comparte la lectura verificada y ejecución en tabla raíz de `Import`. No se ha demostrado equivalencia de otras variantes de entorno o caché.
 - `SQApp.defineSoundGroup` registra nombres por instancia y evita duplicados. Todavía no reproduce audio ni aplica volumen.
 - `ScriptSession` conserva variables, closures y subhilos entre suspensiones. La ventana permite reanudar manualmente; no hay reloj de frames todavía.
-- Falta implementar el opcode Mware `0x3D`, `SQProcess`, las acciones temporizadas y los demás métodos de `SQApp`.
+- Falta implementar el opcode Mware `0x3D`, `SQFile`, las acciones temporizadas y los demás métodos de `SQApp`.
+- `SQProcess` conserva nombre y flags de bloqueo y desuso. `SQAction1D` aplica el factor de potencia al valor inmediato. El gestor del juego sigue controlando los subhilos.
+- `SQApp.getMilliTime` usa un reloj monotónico. El nombre de producto corresponde a VERSIONINFO de la edición local. El título solicitado se conserva por sesión y la ventana lo aplica al terminar cada paso, incluso si falla.
+- `GetSavePathRoot` devuelve una ruta propia en Application Support/Totono/Save. Todavía no crea archivos ni importa partidas de Windows.
 - Audio, video, saves y menús aún no están implementados. Se confirmaron Ogg Vorbis y videos WMV3 con audio WMAv2.
 - Recursos de hasta 256 MiB en memoria por lectura. No hay streaming multimedia todavía.
 - La VM usa enteros de 64 bits; queda estudiar desbordamientos y conversiones que el juego espere de 32 bits.
@@ -66,7 +69,7 @@ El [plan](docs/PORTING_PLAN.md), las [dependencias](docs/DEPENDENCIES.md) y la [
 
 ## Resultado de las pruebas locales
 
-32 tests sintéticos pasan. El inventario de 1,459 scripts termina sin errores e incluye 546 constantes SCRP. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
+34 tests sintéticos pasan. El inventario de 1,459 scripts termina sin errores e incluye 546 constantes SCRP. La verificación completa lee 15,158 recursos efectivos: 10,697 pasan SHA-256 y 4,461 fallan. Los fallidos contienen WebP con nombres PNG y hashes distintos de los registrados en cg-001.npk. Esto apunta a un paquete transformado con índices de hash sin actualizar, no a una prueba de corrupción aleatoria. No se cambió ningún original ni se desactivó la verificación.
 
 Para avanzar hacia la escena inicial hace falta implementar escenas y temporización, además de resolver esta discrepancia de los gráficos. Una copia intacta del paquete de la instalación legítima permitiría distinguir el contenido original del transformado. No se descargan recursos del juego.
 

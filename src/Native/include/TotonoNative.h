@@ -16,6 +16,8 @@ typedef struct TNSession TNSession;
 TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
 // 0 finished, 1 failed, 2 suspended. Use and destroy on the creating thread.
 int tn_session_step(TNSession *session, char *error, size_t capacity);
+const char *tn_session_window_title(TNSession *session);
+void tn_session_set_save_root(TNSession *session, const char *path);
 void tn_session_close(TNSession *session);
 int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
 #ifdef __cplusplus

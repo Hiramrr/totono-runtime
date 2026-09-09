@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func resumeBoot() {
         guard let session else { return }
+        defer { if !session.windowTitle.isEmpty { window.title = session.windowTitle } }
         do {
             let state = try session.step()
             resume.isEnabled = state == .suspended

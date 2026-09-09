@@ -20,6 +20,43 @@ func nutFixture(opcode: UInt8 = 0x13) -> Data {
     return data
 }
 final class ScriptTests: XCTestCase {
+    func testPlatformStateSurvivesSuspension() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = """
+        local app = SQApp("App"), start = app.getMilliTime();
+        if (typeof start != "integer" || start < 0) throw "invalid clock";
+        local root = GetSavePathRoot();
+        if (root.len() == 0) throw "empty save root";
+        if (app.getProductName() != "You and Me and Her: A Love Story") throw "wrong edition";
+        if (app.setWindowTitle("Título de prueba") != 0) throw "title failed";
+        suspend();
+        if (app.getMilliTime() <= start) throw "clock did not advance";
+        if (GetSavePathRoot() != root) throw "save root changed";
+        app.setWindowTitle("Segundo título");
+        """
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(session.windowTitle, "Título de prueba")
+        Thread.sleep(forTimeInterval: 0.01)
+        XCTAssertEqual(try session.step(), .finished)
+        XCTAssertEqual(session.windowTitle, "Segundo título")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        XCTAssertThrowsError(try ScriptSession(script: NutScript(Data("GetSavePathRoot();".utf8)), saveRoot: URL(string: "https://example.com/save")!))
+    }
+    func testProcessFlagsAndActionPowerAreIndependent() throws {
+        try NutScript(Data("""
+        local a = SQProcess("first"), b = SQProcess("second");
+        a.setLock(1); a.setDisused(1);
+        if (!a._locked || !a._disused || b._locked || b._disused) throw "process state shared";
+        a.setLock(0); a.setDisused(0);
+        if (a._locked || a._disused) throw "process flags stuck";
+        local action = SQAction1D("power"); action.setAction(0, 3, 0, 0); action.setPower(0.5);
+        if (action.getNow() != 1.5 || action.getNowNoPower() != 3 || action.getPower() != 0.5) throw "wrong power";
+        """.utf8)).probe(execute: true)
+        for statement in ["SQProcess(null)", "SQProcess(\"\")", "SQProcess(\"p\").setLock(2)", "SQProcess(\"p\").setDisused(true)", "SQAction1D(\"a\").setPower(0.0 / 0.0)", "SQApp(\"App\").getMilliTime(1)", "SQApp(\"App\").setWindowTitle(null)"] {
+            XCTAssertThrowsError(try NutScript(Data((statement + ";").utf8)).probe(execute: true), statement)
+        }
+    }
     func testPersistentSessionResumesLocalsAndClosures() throws {
         let session = try ScriptSession(script: NutScript(Data("""
         local count = 7;

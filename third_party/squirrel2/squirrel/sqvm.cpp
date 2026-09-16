@@ -737,6 +737,9 @@ exception_restore:
 			case _OP_LOAD: TARGET = ci->_literals[arg1]; continue;
 			case _OP_LOADINT: TARGET = (SQInteger)arg1; continue;
 			case _OP_LOADFLOAT: TARGET = *((SQFloat *)&arg1); continue;
+			case _OP_MWARE_TOSTRING:
+				// Mware uses string operands for relative actions, including Move offsets.
+				ToString(STK(arg1), temp_reg); TARGET = temp_reg; continue;
 			case _OP_DLOAD: TARGET = ci->_literals[arg1]; STK(arg2) = ci->_literals[arg3];continue;
 			case _OP_TAILCALL:
 				temp_reg = STK(arg1);

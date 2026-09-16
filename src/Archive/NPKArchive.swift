@@ -1,5 +1,6 @@
 import Foundation
 import Native
+import ImageIO
 
 public struct NPKSegment {
     public let offset: UInt64
@@ -83,7 +84,20 @@ public final class NPKArchive {
         guard r.remaining == 0 else { throw PortError("Trailing NPK table data at \(r.offset)") }
         return result
     }
-    public func read(_ entry: NPKEntry) throws -> Data {
+    static func isDecodableWebP(_ data: Data) -> Bool {
+        guard data.count >= 12, data.prefix(4) == Data("RIFF".utf8), data[8..<12] == Data("WEBP".utf8) else { return false }
+        let size = UInt32(data[4]) | UInt32(data[5]) << 8 | UInt32(data[6]) << 16 | UInt32(data[7]) << 24
+        guard UInt64(size) + 8 == data.count,
+              let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) == 1,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...16384).contains(width), (1...16384).contains(height), width * height <= 64 * 1024 * 1024,
+              CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) != nil,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return false }
+        return true
+    }
+    public func read(_ entry: NPKEntry, allowTransformedWebP: Bool = false) throws -> Data {
         // ponytail: whole resources are buffered up to 256 MiB; replace with segment streaming for larger media.
         guard entry.size <= 256 * 1024 * 1024 else { throw PortError("Resource exceeds current 256 MiB in-memory limit: \(entry.path). Streaming support required.") }
         let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
@@ -99,7 +113,15 @@ public final class NPKArchive {
                 result.append(contentsOf: output)
             } else { result.append(raw) }
         }
-        guard result.count == entry.size, result.sha256 == entry.digest else { throw PortError("SHA-256 mismatch: \(entry.path)\nExpected: \(entry.digest.hex)\nActual: \(result.sha256.hex)\nContent signature: \(result.prefix(12).hex)") }
+        let mismatch = "SHA-256 mismatch: \(entry.path)\nExpected: \(entry.digest.hex)\nActual: \(result.sha256.hex)\nContent signature: \(result.prefix(12).hex)"
+        if result.count == entry.size, result.sha256 != entry.digest,
+           url.lastPathComponent.lowercased() == "cg-001.npk", entry.path.lowercased().hasPrefix("media/cg/"),
+           ["png", "jpg"].contains(URL(fileURLWithPath: entry.path).pathExtension.lowercased()), Self.isDecodableWebP(result) {
+            if allowTransformedWebP { return result }
+            // ponytail: same shape the opt-in accepts; hint it instead of failing silently about integrity.
+            throw PortError(mismatch + "\nLocal WebP with a stale hash; retry with --allow-transformed-webp or the in-app checkbox.")
+        }
+        guard result.count == entry.size, result.sha256 == entry.digest else { throw PortError(mismatch) }
         return result
     }
 }

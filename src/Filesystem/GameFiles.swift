@@ -11,11 +11,14 @@ public enum GamePath {
 }
 
 public final class GameFiles {
+    public let allowTransformedWebP: Bool
+    public private(set) var transformedResources = Set<String>()
     public let root: URL
     public let archives: [NPKArchive]
     public private(set) var files: [String: (NPKArchive, NPKEntry)] = [:]
     public private(set) var overrides = 0
-    public init(root: URL) throws {
+    public init(root: URL, allowTransformedWebP: Bool = false) throws {
+        self.allowTransformedWebP = allowTransformedWebP
         self.root = root.standardizedFileURL
         let fm = FileManager.default
         let base = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).filter { $0.pathExtension.lowercased() == "npk" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -36,7 +39,23 @@ public final class GameFiles {
     }
     public func read(_ path: String) throws -> Data {
         guard let (archive, entry) = files[try GamePath.normalize(path)] else { throw PortError("Missing game resource: \(path)") }
-        return try archive.read(entry)
+        let bytes = try archive.read(entry, allowTransformedWebP: allowTransformedWebP)
+        if bytes.sha256 != entry.digest { transformedResources.insert(try GamePath.normalize(path)) }
+        return bytes
+    }
+    public func fontFiles() throws -> [String: String] {
+        let text = String(decoding: try read("setting.ini"), as: UTF8.self)
+        var section = "", result: [String: String] = [:]
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { section = line; continue }
+            guard section == "[Font]", !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[0].contains("\0"), parts[1].hasPrefix("\""), parts[1].hasSuffix("\""), parts[1].count > 2,
+                  result[parts[0]] == nil, result.count < 128 else { throw PortError("Invalid or duplicate font mapping in setting.ini") }
+            result[parts[0]] = try GamePath.normalize(String(parts[1].dropFirst().dropLast()))
+        }
+        return result
     }
     public func screenSize() throws -> (Int32, Int32) {
         let text = String(decoding: try read("setting.ini"), as: UTF8.self)

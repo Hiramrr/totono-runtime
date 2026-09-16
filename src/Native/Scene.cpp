@@ -57,6 +57,12 @@ class SQScene {
         _lightTimeScale = value;
     }
 }
+class Vector3D {
+    x = 0.0;
+    y = 0.0;
+    z = 0.0;
+    constructor() {}
+}
 class SQAction1D {
     _name = null;
     _now = 0.0;

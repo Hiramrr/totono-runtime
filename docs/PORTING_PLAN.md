@@ -165,3 +165,26 @@ SQApp expone milisegundos monotónicos, el ProductName observado en VERSIONINFO 
 El arranque completa InitGlobalVars y se detiene en SQFile, llamado desde CheckGlobalVars en sys_function.nut, línea 275, y boot.nut, línea 94. Ese flujo lee common/val.npf y admite variantes de apertura. Hay que estudiar el formato antes de implementar persistencia. No se devuelve éxito ficticio ni se sustituye la partida por valores vacíos.
 
 34 tests pasan. La prueba adicional comprueba reloj entre suspensiones, título, aislamiento de flags y potencia de acciones. Los registros de esta etapa quedan en .local/tests-platform.log, .local/build-platform.log y .local/boot-platform.log. El Milestone 1 continúa pendiente.
+
+
+### Archivos, audio y gráficos transformados
+
+SQFile permite lectura de archivos planos bajo la raíz elegida por el host. Usa openat con O_NOFOLLOW en cada componente relativo, verifica archivo regular y límite de 64 MiB. Las lecturas numéricas y seeks comprueban límites. Un archivo ausente devuelve error de apertura; permisos, rutas inseguras y formatos codificados existentes lanzan una excepción. La escritura aún no está implementada.
+
+SQSound usa AVAudioPlayer para decodificar recursos leídos con el mismo control de integridad del VFS. Una prueba con el Ogg local ttb01 produjo duración 83.478 segundos. Las pruebas sintéticas verifican reproducción silenciosa, pausa, reanudación, parada, volumen, panorama y bucle entre dos puntos. Los puntos observados se interpretan en milisegundos. El bucle por temporizador depende del run loop y puede producir discontinuidades; requiere reemplazo por programación de buffers PCM para precisión de muestra. La escala temporal y tipo se conservan, pero no hay interpolaciones temporizadas ni mezclador por categoría.
+
+Las fuentes de setting.ini se cargan con CTFontManagerCreateFontDescriptorsFromData sin instalarlas en el sistema. El archivo determina la cara y peso real. Se conserva noAA para el futuro renderizador. No se simulan variantes de peso no presentes en la fuente.
+
+Se añadió una opción explícita para la instalación transformada. Sólo acepta WebP íntegramente decodificable, con cabecera RIFF y tamaño coherentes, dentro de media/cg en cg-001.npk y extensión PNG o JPG. La verificación original sigue activa por defecto. 4,459 imágenes pasaron la primera exploración; otras dos con extensión JPG pasaron la comprobación ampliada. No implica coincidencia con los hashes originales.
+
+El arranque ahora llega a SQSprite durante CreateColorSP en SystemInit. La renderización, controles, opcode 0x3D, guardados completos y reproducción de historia siguen pendientes. No se ha alcanzado el Milestone 1. Registros en .local/tests-host.log, .local/build-host-release.log, .local/boot-font.log y .local/webp-*.json.
+
+### Continuación con AppKit, sprites y texto
+
+La app dentro de `dist` carga automáticamente los NPK de la carpeta superior. Sólo abre el selector si no encuentra `script.npk` y `cg-001.npk`. La prueba visual confirmó el arranque sin argumentos y sin panel.
+
+El host dibuja imágenes y colores con Core Graphics, texto básico con Core Text y audio con AVAudioPlayer. AppKit corrige la orientación del fotograma antes de mostrarlo. Las pulsaciones que empiezan y terminan entre dos frames conservan sus estados de bajada y subida.
+
+Los imports relativos se resuelven bajo `media/script` cuando no existe una coincidencia exacta. Esto permite cargar `lang/en/z1111.nut`. El arranque supera también la configuración de escritura, el fade de texto, la rueda inactiva, `clearFontCache` y `RandomI` inclusivo.
+
+La ejecución llega a la escena posterior a `z1111.nut`, mantiene 20 sprites y no lanza otra excepción, pero el fotograma queda negro. El siguiente trabajo es localizar la operación visual que oculta esos sprites. No conviene añadir más métodos nativos hasta resolver ese render. Pasan 43 tests sintéticos y el build Release ARM64 conserva firma ad hoc válida.

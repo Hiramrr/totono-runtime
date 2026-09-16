@@ -67,23 +67,26 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 
 | Llamada | Estado |
 | --- | --- |
-| `Import` | Parcial. Una ruta, ejecución en tabla raíz. Sin caché ni variantes de entorno. |
+| `Import` | Parcial. Acepta rutas completas y rutas relativas a `media/script`, con ejecución en tabla raíz. Sin caché ni variantes de entorno. |
 | `GetScreenWidth` | Lee SCREEN_WIDTH de setting.ini. |
 | `GetScreenHeight` | Lee SCREEN_HEIGHT de setting.ini. |
-| `SQApp` | Constructor y `loadSystemFont` del arranque mediante Core Text. Otros métodos pendientes. |
+| `SQApp` | Fuentes Core Text, reloj, título, entrada básica, audio por tipo y grupo, `RandomI` y limpieza de caché compatible. Otros métodos pendientes. |
 | `SQScene` | Estado de habilitación y tres escalas temporales. Sin renderizado. |
 | `SQAction1D` | Acciones de duración cero y tempo cero. Las acciones temporizadas fallan explícitamente. |
 | `IncludeFile` | Una ruta verificada, ejecución en tabla raíz. |
 | `SQApp.defineSoundGroup` | Registro acotado de nombres por instancia, sin duplicados. Sin reproducción ni volumen. |
 | `SQProcess` | Nombre, setLock y setDisused con flags enteros 0/1. El gestor del juego controla los subhilos. |
-| `SQFile` | Pendiente. Bloquea CheckGlobalVars, sys_function.nut, línea 275. |
+| `SQFile` | Lectura plana confinada, enteros/floats de 32 bits, seek y tamaño. Pendientes escritura, cadenas y formato codificado. |
+| `SQSound` | AVAudioPlayer, carga verificada, controles básicos y bucles por temporizador. Pendientes mezcla por grupos, fades y bucles precisos. |
+| `SQSprite` | Render básico con imagen o color, prioridad, escala y fade lineal. Faltan transiciones, rotación, gradientes y varios efectos. |
+| `SQText` | Core Text básico, campo, posición, color, prioridad y fade. La escritura progresiva y ruby están pendientes. |
 | `SQApp.getMilliTime` | Milisegundos monotónicos desde la creación de la instancia. |
 | `SQApp.getProductName`, `setWindowTitle` | Nombre de la edición local y título por sesión, aplicado por AppKit después de cada paso. |
 | `GetSavePathRoot` | Ruta propia configurable en ScriptSession. No implica soporte de lectura ni escritura de partidas. |
-| `Print` | Sin ejecución de diálogos. |
-| `BG` | Sin binding de escena. AppKit sólo previsualiza un PNG local. |
-| `MusicStart` | No implementada. |
-| `SceneEnd` | No implementada. |
+| `Print` | El texto básico llega al renderizador. Falta reproducir el diálogo completo. |
+| `BG` | Los comandos crean sprites, pero la primera escena aún queda negra. |
+| `MusicStart` | Carga y reproduce audio con AVAudioPlayer. Mezcla y sincronía completas pendientes. |
+| `SceneEnd` | El primer cierre de escena se ejecuta; quedan rutas sin probar. |
 
 La VM reconoce 61 valores del Squirrel original. La instalación utiliza los valores listados arriba, incluido `0x3D`, fuera de esa tabla. Reconocer una instrucción no garantiza la semántica de Mware ni sus APIs.
 

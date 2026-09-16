@@ -163,7 +163,7 @@ final class ScriptTests: XCTestCase {
     func testDisassemblyShowsCallAndUnknownInstruction() throws {
         let output = try NutScript(Data("MissingMwareAPI(42);".utf8)).disassembly()
         for field in ["Function:", "line=1", "offset=", "PREPCALLK", "MissingMwareAPI"] { XCTAssertTrue(output.contains(field), output) }
-        XCTAssertTrue(try NutScript(nutFixture(opcode: 0x3d)).disassembly().contains("UNKNOWN_0x3D"))
+        XCTAssertTrue(try NutScript(nutFixture(opcode: 0x3e)).disassembly().contains("UNKNOWN_0x3E"))
     }
     func testBothDLOADLiteralIndexesAreValidated() throws {
         let script = try NutScript(Data("local t = { one = \"two\" };".utf8))
@@ -184,11 +184,11 @@ final class ScriptTests: XCTestCase {
         for end in 4..<bytes.count - 4 { XCTAssertThrowsError(try NutScript(bytes.prefix(end)), "truncated length \(end)") }
     }
     func testUnknownOpcodeIncludesLocationAndArguments() throws {
-        let script = try NutScript(nutFixture(opcode: 0x3d))
-        XCTAssertEqual(script.opcodes["UNKNOWN_0x3D"], 1)
+        let script = try NutScript(nutFixture(opcode: 0x3e))
+        XCTAssertEqual(script.opcodes["UNKNOWN_0x3E"], 1)
         XCTAssertThrowsError(try script.probe(execute: true)) {
             let message = String(describing: $0)
-            for field in ["Unsupported opcode", "synthetic.nut", "Line: 1", "Offset:", "Arguments:", "0x3D"] { XCTAssertTrue(message.contains(field), message) }
+            for field in ["Unsupported opcode", "synthetic.nut", "Line: 1", "Offset:", "Arguments:", "0x3E"] { XCTAssertTrue(message.contains(field), message) }
         }
     }
     func testUnusedUnknownOpcodeLoadsButExecutionFails() throws {
@@ -196,17 +196,26 @@ final class ScriptTests: XCTestCase {
             let compiled = try NutScript(Data(("function risky() { return 7; } " + call).utf8))
             let fn = try XCTUnwrap(compiled.functions.first { $0.name == "risky" })
             var bytes = compiled.nativeClosure
-            bytes[try XCTUnwrap(fn.instructions.first).offset + 4] = 0x3d
+            bytes[try XCTUnwrap(fn.instructions.first).offset + 4] = 0x3e
             let script = try NutScript(bytes, native: true)
             try script.probe()
             if call.isEmpty { try script.probe(execute: true) }
             else {
                 XCTAssertThrowsError(try script.probe(execute: true)) {
                     let error = String(describing: $0)
-                    for field in ["Unsupported opcode", "0x3D", "Function: risky", "Arguments:", "Offset:"] { XCTAssertTrue(error.contains(field), error) }
+                    for field in ["Unsupported opcode", "0x3E", "Function: risky", "Arguments:", "Offset:"] { XCTAssertTrue(error.contains(field), error) }
                 }
             }
         }
+    }
+    func testMwareToStringOpcodeExecutes() throws {
+        let compiled = try NutScript(Data("local x=7, y=x; if(typeof y != \"string\" || y != \"7\") throw \"conversion failed\";".utf8))
+        let move = try XCTUnwrap(compiled.functions.flatMap(\.instructions).first { $0.opcode == 0x0a })
+        var bytes = compiled.nativeClosure
+        bytes[move.offset + 4] = 0x3d
+        let script = try NutScript(bytes, native: true)
+        XCTAssertEqual(script.opcodes["MWARE_TOSTRING"], 1)
+        try script.probe(execute: true)
     }
     func testSourceScanIncludesRealCalls() throws {
         let script = try NutScript(Data("MissingMwareAPI(42);\n".utf8))

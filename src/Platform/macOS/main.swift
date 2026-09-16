@@ -7,12 +7,14 @@ func json(_ value: Any) throws {
     FileHandle.standardOutput.write(data); print()
 }
 func cli(_ args: [String]) throws -> Bool {
+    let allowTransformedWebP = args.contains("--allow-transformed-webp")
+    let args = args.filter { $0 != "--allow-transformed-webp" }
     guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
     if command == "--help" {
-        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--game GAME [--debug]\nNo arguments: choose a game folder. This build is not yet playable."); return true
+        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--dump-scene GAME STEPS\n--game GAME [--debug]\nNo arguments: use the app's parent folder, or show the folder picker if the NPK files are elsewhere. This build is not yet playable."); return true
     }
     guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
-    let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true))
+    let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true), allowTransformedWebP: allowTransformedWebP)
     switch command {
     case "inspect", "--validate-game":
         var validation = "valid"
@@ -40,7 +42,7 @@ func cli(_ args: [String]) throws -> Bool {
             do { _ = try game.read(path) } catch { errors.append(["resource": path, "error": String(describing: error)]) }
         }
         guard checked > 0 else { throw PortError("No resources match the verification filter") }
-        try json(["checked": checked, "passed": checked - errors.count, "errors": errors])
+        try json(["checked": checked, "passed": checked - errors.count - game.transformedResources.count, "transformedWebP": game.transformedResources.sorted(), "errors": errors])
         if !errors.isEmpty { throw PortError("Resource verification failed: \(errors.count) of \(checked)") }
     case "disassemble":
         guard args.count == 3 else { throw PortError("disassemble requires a virtual script path") }
@@ -57,10 +59,55 @@ func cli(_ args: [String]) throws -> Bool {
             if state == .finished { return true }
         }
         throw PortError("Step limit reached with the script suspended; this is not completion")
+    case "--dump-scene":
+        guard args.count == 3, let count = Int(args[2]), (1...20000).contains(count) else { throw PortError("--dump-scene requires a step count from 1 to 20000") }
+        // ponytail: blind autoplay (Enter mash plus periodic center click) to reach deep menus for layout inspection; choices take defaults.
+        let dumpSession = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
+        let size = try game.screenSize()
+        // ponytail: TOTONO_CLICK=x,y overrides the autoplay click point (default: screen center).
+        var click = (x: Double(size.0) / 2, y: Double(size.1) / 2)
+        if let spec = ProcessInfo.processInfo.environment["TOTONO_CLICK"] {
+            let parts = spec.split(separator: ",").compactMap { Double($0) }
+            if parts.count == 2 { click = (parts[0], parts[1]) }
+        }
+        let hotspots = [(512.0, 500.0), click, (127.0, 423.0)]
+        var spot = 0
+        dumpSession.mouseMove(x: click.x, y: click.y)
+        do {
+            // ponytail: TOTONO_NOINPUT disables autoplay taps for control runs; choices then stay open.
+            // TOTONO_NOENTER drops Enter taps (clicks only) to isolate input-driven branches.
+            let blind = getenv("TOTONO_NOINPUT") != nil
+            let noEnter = getenv("TOTONO_NOENTER") != nil
+            for step in 1...count {
+                if !blind {
+                    if !noEnter && step % 3 == 0 { dumpSession.key(28, down: true) }
+                    if step % 8 == 0 {
+                        let point = hotspots[spot % hotspots.count]; spot += 1
+                        dumpSession.mouseMove(x: point.0, y: point.1)
+                        dumpSession.key(251, down: true)
+                    }
+                }
+                let state = try dumpSession.step()
+                if !blind { dumpSession.key(28, down: false); dumpSession.key(251, down: false) }
+                if step % 1000 == 0 { FileHandle.standardError.write(Data("step \(step) sprites=\(dumpSession.spriteCount)\n".utf8)) }
+                if state == .finished { print("finished at step \(step)"); break }
+            }
+        } catch {
+            print(dumpSession.dump)
+            throw error
+        }
+        print(dumpSession.dump)
     case "--probe-script", "--boot":
         let path = args.count > 2 ? args[2] : "media/script/main.nut"
         let script = try NutScript(game.read(path)); try script.probe(execute: command == "--boot", files: command == "--boot" ? game : nil)
         print("Squirrel 2.2.5 ARM64: \(command == "--boot" ? "executed" : "loaded") \(path)")
+    case "constants":
+        var seen = Set<String>()
+        for path in game.files.keys.sorted() where path.hasSuffix(".nut") {
+            for (name, value) in try NutScript(game.read(path)).constants where seen.insert(name).inserted {
+                print("\(name)=\(value)")
+            }
+        }
     case "scripts":
         var ops: [String: Int] = [:], calls: [String: Int] = [:], errors: [[String: String]] = [], source: [String] = [], binary = 0, trailers = 0, constants = 0
         for path in game.files.keys.sorted() where path.hasSuffix(".nut") {

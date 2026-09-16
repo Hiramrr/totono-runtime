@@ -1,0 +1,888 @@
+import XCTest
+@testable import Core
+
+final class HostTests: XCTestCase {
+    func testTextUsesLoadedFontAndRendersIntoItsField() throws {
+        let source = """
+        local app=SQApp("App"), text=SQText("text");
+        app.loadSystemFont("body", "ＭＳ Ｐゴシック", 24, 400, 10, 0, 0);
+        app.clearFontCache("body");
+        text.initialize(0); text.setFont("body"); text.setFontColor(0,1,1,1,0,0);
+        text.setField(120,50,0); text.move(4,4,0,0); text.create("Hello"); suspend();
+        if(text.getString()!="Hello" || text.getPriority()!=0) throw "text state lost";
+        text.setTypingSpeed(2); text.setMinTypingTime(0.1); text.setMaxTypingTime(0.5);
+        text.setTypingThreshold(0.2); text.setTypingTimer(0.3);
+        if(text.getTypingSpeed()!=2 || text.getMinTypingTime()!=0.1 || text.getMaxTypingTime()!=0.5 || text.getTypingTimer()!=0.3) throw "typing state lost";
+        text.clear();
+        """
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        let image = try session.render(width: 128, height: 64)
+        let pixels = Array(try XCTUnwrap(image.dataProvider?.data) as Data)
+        XCTAssertTrue(stride(from: 0, to: pixels.count, by: 4).contains { pixels[$0] > 0 || pixels[$0 + 1] > 0 || pixels[$0 + 2] > 0 })
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSoundFrequencySlidesPlaybackRate() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSound("pitch");
+        s.setFrequency(0.6, 0, 0);
+        if (s.getFrequency() != 0.6) throw "rate lost";
+        s.setFrequency(1, 1000, 0); suspend();
+        if (s.getFrequency() != 0.8) throw "rate slide";
+        foreach (bad in [[0.4, 0, 0], [2.5, 0, 0], [1, -1, 0], [1, 0, 61]]) {
+            local caught = false;
+            try { s.setFrequency(bad[0], bad[1], bad[2]); } catch (e) { caught = true; }
+            if (!caught || s.getFrequency() != 0.8) throw "invalid rate accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.5), .finished)
+    }
+    func testSoundFadeUsesFrameClockAndCanBeReplaced() throws {
+        let source = """
+        local sound = SQSound("fade"), other = SQSound("other");
+        sound.setVolume(0,0,0); sound.setVolume(1,1000,0);
+        other.setPan(1,1000,1); other.setFrequency(1,4000,0);
+        suspend();
+        if (sound.getVolume()!=0.25 || other.getVolume()!=1) throw "fade step or isolation";
+        if (other.getPan()!=0.0625 || other.getFrequency()!=1) throw "quadratic pan or normal frequency";
+        sound.setTimeScale(0); suspend();
+        if (sound.getVolume()!=0.25) throw "frozen fade advanced";
+        sound.setTimeScale(2); suspend();
+        if (sound.getVolume()!=0.75) throw "scaled fade";
+        sound.setVolume(0.25,500,0); suspend();
+        if (sound.getVolume()!=0.25) throw "replacement or endpoint";
+        sound.setVolume(1,1000,0); sound.setVolume(0.5,0,0); suspend();
+        if (sound.getVolume()!=0.5) throw "immediate volume did not cancel fade";
+        if (other.getPan()!=1) throw "pan endpoint";
+        local rejected = false;
+        try { other.setFrequency(3,0,0); } catch(e) { rejected = true; }
+        if (!rejected) throw "unsupported frequency accepted";
+        rejected = false;
+        try { other.setPan(2,0,0); } catch(e) { rejected = true; }
+        if (!rejected || other.getPan()!=1) throw "invalid pan accepted";
+        foreach (parameters in [[-1,0,0],[1,-1,0],[1,86400001,0],[1,1000,61]]) {
+            local caught = false;
+            try { sound.setVolume(parameters[0], parameters[1], parameters[2]); } catch(e) { caught = true; }
+            if (!caught || sound.getVolume()!=0.5) throw "invalid fade changed volume";
+        }
+        """;
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)))
+        for _ in 0..<5 { XCTAssertEqual(try session.step(elapsed: 0.25), .suspended) }
+        XCTAssertEqual(try session.step(elapsed: 0.25), .finished)
+    }
+    func testDisconnectedGamepadAcceptsMwareButtonFlags() throws {
+        let source = """
+        local app = SQApp("App");
+        if (abs(-7) != 7 || floor(1.9) != 1) throw "Squirrel math library";
+        if (app.getMouseWheelState() != 0) throw "idle mouse wheel";
+        for (local i=0; i<20; i++) { local n=RandomI(0,2); if (n<0 || n>2) throw "random range"; }
+        if (RandomI(5,5) != 5) throw "fixed random range";
+        foreach (button in [1,2,4,8,16,32,64,128,256,512,4096,8192,16384,32768,65536,131072]) {
+            if (app.getGamepadButtonState(15, button) != 0) throw "disconnected button is pressed";
+        }
+        foreach (pair in [[-1,4096],[16,4096],[0,0],[0,-1],[0,1024],[0,262144],[0,4096.5],[0.5,4096]]) {
+            local caught = false;
+            try { app.getGamepadButtonState(pair[0], pair[1]); } catch (e) { caught = true; }
+            if (!caught) throw "invalid gamepad input accepted";
+        }
+        """;
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8))).step(), .finished)
+    }
+    func testSpriteRenderingOrderAndLifetime() throws {
+        let source = """
+        local back = SQSprite("back"), front = SQSprite("front");
+        front.setActionCompatibleMode(1);
+        back.createColor(4,4,1,0,0); back.setPriority(0); back.move(0,0,0,0);
+        front.createColor(2,2,0,0,1); front.setPriority(1); front.move(1,1,0,0);
+        front.getMove(); if(SQMATH_RET_1!=1||SQMATH_RET_2!=1||SQMATH_RET_3!=0) throw "position lost";
+        front.getColor(0); if(SQMATH_RET_3!=1||SQMATH_RET_4!=1) throw "color lost";
+        front.move(5,7,1000,0); front.scale(3,5,1000,0);
+        if(!front.isMoving()||!front.isScaling()) throw "timed actions inactive";
+        suspend();
+        front.getMove(); if(SQMATH_RET_1!=2||SQMATH_RET_2!=2.5) throw "move interpolation";
+        front.getScale(); if(SQMATH_RET_1!=1.5||SQMATH_RET_2!=2) throw "scale interpolation";
+        front.setErase(1); suspend(); front=null; back=null;
+        """
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(session.spriteCount, 2)
+        let rendered = try session.render(width: 4, height: 4)
+        let pixels = Array(try XCTUnwrap(rendered.dataProvider?.data) as Data)
+        let colors = (0..<4).flatMap { y in (0..<4).map { x -> [UInt8] in
+            let offset = y * rendered.bytesPerRow + x * 4
+            return Array(pixels[offset..<offset+4])
+        } }
+        XCTAssertEqual(colors[0], [255,0,0,255])
+        XCTAssertEqual(colors[5], [0,0,255,255])
+        XCTAssertEqual(colors[15], [255,0,0,255])
+        XCTAssertEqual(colors.filter { $0 == [0,0,255,255] }.count, 4)
+        XCTAssertEqual(colors.filter { $0 == [255,0,0,255] }.count, 12)
+        XCTAssertEqual(try session.step(elapsed: 0.25), .suspended)
+        let red = Array(try XCTUnwrap(try session.render(width: 4, height: 4).dataProvider?.data) as Data)
+        XCTAssertEqual(stride(from: 0, to: red.count, by: 4).filter { red[$0] == 255 }.count, 16)
+        XCTAssertEqual(try session.step(), .finished)
+        XCTAssertEqual(session.spriteCount, 0)
+        XCTAssertThrowsError(try session.render(width: -1, height: 4))
+    }
+    func testTextFontColorRoundTripsThroughMathResults() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local text=SQText("color"); text.initialize(0);
+        text.getFontColor(1);
+        if(SQMATH_RET_1!=1||SQMATH_RET_2!=1||SQMATH_RET_3!=1||SQMATH_RET_4!=1) throw "default color";
+        text.setFontColor(2,1,0.5,0.25,0,0); text.fade(0.5,0,0);
+        text.getFontColor(2);
+        if(SQMATH_RET_1!=1||SQMATH_RET_2!=0.5||SQMATH_RET_3!=0.25||SQMATH_RET_4!=0.5) throw "stored color";
+        text.setFontColor(-1,0,1,0,0,0);
+        text.getFontColor(0);
+        if(SQMATH_RET_1!=0||SQMATH_RET_2!=1||SQMATH_RET_3!=0) throw "fill all start";
+        text.getFontColor(5);
+        if(SQMATH_RET_1!=0||SQMATH_RET_2!=1||SQMATH_RET_3!=0) throw "fill all end";
+        foreach(index in [-1,6]) {
+            local caught=false;
+            try { text.getFontColor(index); } catch(e) { caught=true; }
+            if(!caught) throw "color index accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testTextCharacterRectMeasuresLaidOutLines() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        app.loadSystemFont("body", "ＭＳ Ｐゴシック", 24, 400, 10, 0, 0);
+        local text=SQText("rect"); text.initialize(0); text.setFont("body");
+        text.setField(200,100,0); text.move(10,20,0,0); text.create("ABC");
+        text.getCharacterRect(0);
+        if(typeof SQMATH_RET_1!="float" || SQMATH_RET_3<=0 || SQMATH_RET_4<=0) throw "rect shape";
+        if(SQMATH_RET_2<10 || SQMATH_RET_2>=120) throw "rect field";
+        local y0=SQMATH_RET_2; local x0=SQMATH_RET_1;
+        text.getCharacterRect(1);
+        if(SQMATH_RET_2!=y0 || SQMATH_RET_1<=x0) throw "same line order";
+        text.getCharacterRect(3); text.getCharacterRect(-1);
+        if(SQMATH_RET_1!=0 || SQMATH_RET_2!=0 || SQMATH_RET_3!=0 || SQMATH_RET_4!=0) throw "range zeros";
+        text.create("A\\nB"); text.getCharacterRect(2);
+        if(SQMATH_RET_2<=y0 || SQMATH_RET_4<=0) throw "next line";
+        text.clear(); text.getCharacterRect(0);
+        if(SQMATH_RET_1!=0 || SQMATH_RET_4!=0) throw "empty zeros";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testTextSizeScaleRotate() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        app.loadSystemFont("body", "ＭＳ Ｐゴシック", 24, 400, 10, 0, 0);
+        local text=SQText("probe"); text.initialize(0); text.setFont("body");
+        text.setField(200,100,0); text.create("Hi");
+        text.getSize(); if(SQMATH_RET_1<=0||SQMATH_RET_2<=0) throw "size not measured";
+        text.getScale(); if(SQMATH_RET_1!=1||SQMATH_RET_2!=1) throw "default scale";
+        text.getRotate(); if(SQMATH_RET_1!=0||SQMATH_RET_2!=0||SQMATH_RET_3!=0) throw "default rotate";
+        text.scale(2,3,0,0); text.rotate(1,2,3,0,0);
+        text.getScale(); if(SQMATH_RET_1!=2||SQMATH_RET_2!=3) throw "scale lost";
+        text.getRotate(); if(SQMATH_RET_1!=1||SQMATH_RET_2!=2||SQMATH_RET_3!=3) throw "rotate lost";
+        if(text.isMoving()||text.isScaling()||text.isRotating()) throw "phantom action";
+        text.setCenter(1,2); text.setPivot(3,4); text.setOriginCoord(0,0); text.setBlendMode(1);
+        text.move(0,0,0,0); text.move(8,4,1000,0); suspend();
+        text.getMove(); if(SQMATH_RET_1!=8||SQMATH_RET_2!=4) throw "timed move endpoint";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 1.0), .finished)
+    }
+    func testFormatCoversObservedGameSpecifiers() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        if(format("『%s』", "hi")!="『hi』") throw "s format";
+        if(format("%s/%s", "a", "b")!="a/b") throw "multi s";
+        if(format("ENDRoll%02d", 3)!="ENDRoll03") throw "zero pad";
+        if(format("%d", 42)!="42" || format("100 %%")!="100 %") throw "int or escape";
+        local caught=false;
+        try { format("『%s』"); } catch(e) { caught=true; }
+        if(!caught) throw "missing arg accepted";
+        caught=false;
+        try { format("%q", 1); } catch(e) { caught=true; }
+        if(!caught) throw "bad spec accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSystemDateMatchesLocalCalendar() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local now=date();
+        if(typeof now!="table"||now.month<0||now.month>11||now.day<1||now.day>31) throw "date shape";
+        if(now.wday<0||now.wday>6||now.hour<0||now.hour>23||now.min<0||now.min>59) throw "date range";
+        local fixed=date(0);
+        if(fixed.year<1969||fixed.year>1971) throw "epoch year";
+        local caught=false;
+        try { date(1,2); } catch(e) { caught=true; }
+        if(!caught) throw "date arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testCountTextLengthCountsCharacters() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local empty = CountTextLength("");
+        if(typeof empty!="table" || empty.text!=0) throw "empty";
+        if(CountTextLength("\\r\\nHello.").text!=8) throw "ascii";
+        if(CountTextLength("¿Qué?").text!=5) throw "multibyte";
+        local caught=false;
+        try { CountTextLength(); } catch(e) { caught=true; }
+        if(!caught) throw "arity";
+        caught=false;
+        try { CountTextLength(42); } catch(e) { caught=true; }
+        if(!caught) throw "type";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteFadeTimerRestoresProgress() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("fade"); sprite.createColor(1,1,1,1,1);
+        sprite.fade(0,1000,0); sprite.setFadeTimer(250);
+        if(sprite.getFadeTimer()!=250 || sprite.getFade()!=0.75) throw "timer restore";
+        suspend();
+        sprite.setFadeTimer(250.5);
+        if(sprite.getFadeTimer()!=250) throw "float timer";
+        foreach(value in [-1,86400001]) {
+            local caught=false;
+            try { sprite.setFadeTimer(value); } catch(e) { caught=true; }
+            if(!caught || sprite.getFadeTimer()!=250) throw "bounds or state changed";
+        }
+        sprite.setFadeTimer(1000);
+        if(sprite.getFadeTimer()!=1000 || sprite.isFading()) throw "endpoint";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+        let axl = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("axl"); sprite.createColor(1,1,1,1,1);
+        sprite.fade(0,1000,49); suspend();
+        if(sprite.getFade()!=0.75) throw "Axl1d fade easing";
+        """.utf8)))
+        XCTAssertEqual(try axl.step(), .suspended)
+        XCTAssertEqual(try axl.step(elapsed: 0.5), .finished)
+    }
+    func testSpriteImageDrawsTopDown() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // 2x2 PNG: white top row, black bottom row. No game content.
+        let image = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAD0lEQVR4nGP8//8/AxwAACP4Av/40GF2AAAAAElFTkSuQmCC")!
+        let entries = [("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8)), ("media/w.png", image)]
+        try npkFixture(entries).write(to: root.appendingPathComponent("test.npk"))
+        let session = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("orient"); sprite.create("media/w.png",0,0,-1,-1); sprite.move(0,0,0,0); suspend();
+        """.utf8)), files: GameFiles(root: root))
+        XCTAssertEqual(try session.step(), .suspended)
+        let rendered = try session.render(width: 2, height: 2)
+        let pixels = Array(rendered.dataProvider?.data as Data? ?? Data())
+        var stride = rendered.bytesPerRow
+        XCTAssertEqual(Array(pixels[0..<8]), [255,255,255,255,255,255,255,255])
+        XCTAssertEqual(Array(pixels[(stride*(rendered.height-1))..<(stride*(rendered.height-1)+8)]), [0,0,0,255,0,0,0,255])
+        let placed = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("placed"); sprite.create("media/w.png",0,0,-1,-1); sprite.move(0,4,0,0); suspend();
+        """.utf8)), files: GameFiles(root: root))
+        XCTAssertEqual(try placed.step(), .suspended)
+        let canvas = try placed.render(width: 2, height: 6)
+        let bytes = Array(canvas.dataProvider?.data as Data? ?? Data())
+        stride = canvas.bytesPerRow
+        for row in [0, 1, 2, 3] {
+            XCTAssertEqual(Array(bytes[(stride*row)..<(stride*row+8)]), [0,0,0,0,0,0,0,0], "row \(row)")
+        }
+        XCTAssertEqual(Array(bytes[(stride*4)..<(stride*4+8)]), [255,255,255,255,255,255,255,255])
+        XCTAssertEqual(Array(bytes[(stride*5)..<(stride*5+8)]), [0,0,0,255,0,0,0,255])
+    }
+    func testScreenCaptureKeepsOrientationAndCropCoordinates() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try npkFixture([("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8))]).write(to: root.appendingPathComponent("test.npk"))
+        let files = try GameFiles(root: root)
+        let session = try ScriptSession(script: NutScript(Data("""
+        local top=SQSprite("top"), bottom=SQSprite("bottom"), capture=SQSprite("capture");
+        top.createColor(4,2,1,0,0); bottom.createColor(4,2,0,0,1);
+        bottom.move(0,2,0,0); capture.setPriority(10); suspend();
+        capture.createScreen(0,0,4,4); top.setErase(1); bottom.setErase(1); suspend();
+        """.utf8)), files: files)
+        XCTAssertEqual(try session.step(), .suspended)
+        let original = try session.render(width: 1024, height: 576)
+        let originalBytes = Array(try XCTUnwrap(original.dataProvider?.data) as Data)
+        XCTAssertEqual(Array(originalBytes[0..<4]), [255,0,0,255])
+        XCTAssertEqual(try session.step(), .suspended)
+        let captured = try session.render(width: 1024, height: 576)
+        XCTAssertEqual(try XCTUnwrap(captured.dataProvider?.data) as Data, Data(originalBytes))
+
+        let cropped = try ScriptSession(script: NutScript(Data("""
+        local top=SQSprite("top"), bottom=SQSprite("bottom"), capture=SQSprite("crop");
+        top.createColor(4,2,1,0,0); bottom.createColor(4,2,0,0,1); bottom.move(0,2,0,0);
+        capture.createScreen(0,2,4,2); top.setErase(1); bottom.setErase(1); suspend();
+        """.utf8)), files: files)
+        XCTAssertEqual(try cropped.step(), .suspended)
+        let image = try cropped.render(width: 4, height: 2)
+        let bytes = Array(try XCTUnwrap(image.dataProvider?.data) as Data)
+        XCTAssertEqual(Array(bytes[0..<4]), [0,0,255,255])
+        XCTAssertEqual(Array(bytes[image.bytesPerRow..<image.bytesPerRow+4]), [0,0,255,255])
+    }
+    func testSpriteDxl2ScaleAdvancesLinear() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local zoom=SQSprite("zoom"); zoom.createColor(1,1,1,1,1); zoom.scale(1,1,0,0); zoom.scale(3,5,1000,4);
+        local ease=SQSprite("ease"); ease.createColor(1,1,1,1,1); ease.scale(1,1,0,0); ease.scale(5,5,1000,1);
+        suspend();
+        zoom.getScale(); if(SQMATH_RET_1!=2||SQMATH_RET_2!=3) throw "Dxl2 linear scale failed";
+        ease.getScale(); if(SQMATH_RET_1!=2||SQMATH_RET_2!=2) throw "tempo 1 quadratic scale failed";
+        local caught=false; try { zoom.scale(1,1,1000,61); } catch(e) { caught=true; }
+        if(!caught) throw "unknown scale tempo accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.5), .finished)
+    }
+    func testSpriteTransitionIsInstantCut() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("wipe"); sprite.createColor(4,4,1,1,1);
+        sprite.transition(1.0,0.0,1.0,"cg/data/slide_04_00_1.png",300,0);
+        if(sprite.isTransitioning()) throw "transition should stay inactive";
+        foreach(bad in [[1.0,0.0,1.0,"",300,0],[1.0,0.0,1.0,"cg/data/slide_04_00_1.png",-1,0],[1.0,0.0,1.0,"cg/data/slide_04_00_1.png",300,61]]) {
+            local caught=false;
+            try { sprite.transition(bad[0],bad[1],bad[2],bad[3],bad[4],bad[5]); } catch(e) { caught=true; }
+            if(!caught) throw "invalid transition accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteDxl1dMoveAdvances() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("ease"); sprite.createColor(1,1,1,1,1); sprite.move(0,0,0,0); sprite.move(8,4,1000,50); suspend();
+        sprite.getMove(); if(SQMATH_RET_1!=6||SQMATH_RET_2!=3) throw "Dxl1d easing failed";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.5), .finished)
+        let menu = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("menu"); sprite.createColor(1,1,1,1,1); sprite.move(0,0,0,0); sprite.move(8,4,1000,2); suspend();
+        sprite.getMove(); if(SQMATH_RET_1!=6||SQMATH_RET_2!=3) throw "tempo 2 easing failed";
+        """.utf8)))
+        XCTAssertEqual(try menu.step(), .suspended)
+        XCTAssertEqual(try menu.step(elapsed: 0.5), .finished)
+        let linear = try ScriptSession(script: NutScript(Data("""
+        local sprite=SQSprite("linear"); sprite.createColor(1,1,1,1,1); sprite.move(0,0,0,0); sprite.move(8,4,1000,4); suspend();
+        sprite.getMove(); if(SQMATH_RET_1!=4||SQMATH_RET_2!=2) throw "Dxl2 linear move failed";
+        """.utf8)))
+        XCTAssertEqual(try linear.step(), .suspended)
+        XCTAssertEqual(try linear.step(elapsed: 0.5), .finished)
+    }
+    func testKeyTransitionsAreStableWithinEachStep() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        if(app.getKeyState(13)!=0) { throw "initial key"; }
+        suspend();
+        if(app.getKeyState(13)!=1||app.getKeyState(13)!=1) { throw "down edge"; }
+        suspend();
+        if(app.getKeyState(13)!=2) { throw "hold"; }
+        suspend();
+        if(app.getKeyState(13)!=3) { throw "up edge"; }
+        suspend();
+        if(app.getKeyState(13)!=0) { throw "free"; }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        session.key(13, down: true); XCTAssertEqual(try session.step(), .suspended)
+        session.key(13, down: true); XCTAssertEqual(try session.step(), .suspended)
+        session.key(13, down: false); XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+
+        let tap = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        suspend();
+        if(app.getKeyState(13)!=1) throw "tap lost";
+        suspend();
+        if(app.getKeyState(13)!=3) throw "release lost";
+        """.utf8)))
+        XCTAssertEqual(try tap.step(), .suspended)
+        tap.key(13, down: true); tap.key(13, down: false)
+        XCTAssertEqual(try tap.step(), .suspended)
+        XCTAssertEqual(try tap.step(), .finished)
+    }
+    func testConfigValuesRoundTrip() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app = SQApp("App");
+        if (app.getConfig_FullScreen() != 0 || app.isFullScreen() != 0) throw "defaults";
+        if (app.getFrameRate() != 60 || app.getFrameRate() != app.getConfig_FrameRate()) throw "rate default";
+        app.setFullScreen(1); app.setConfig_FixedAspect(0); app.setFrameRate(30);
+        app.setConfig_ScreenSize(800, 600); app.applyPresetConfig(2);
+        if (app.isFullScreen() != 1 || app.getConfig_FixedAspect() != 0) throw "stored";
+        if (app.getFrameRate() != 30) throw "rate stored";
+        app.getConfig_ScreenSize();
+        if (SQMATH_RET_1 != 800 || SQMATH_RET_2 != 600) throw "screen stored";
+        local caught = false;
+        try { app.setFullScreen(1, 2); } catch (e) { caught = true; }
+        if (!caught) throw "config arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testAppCursorStaysDefault() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app = SQApp("App");
+        app.setCursor(1);
+        local caught = false;
+        try { app.setCursor(); } catch (e) { caught = true; }
+        if (!caught) throw "cursor arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testAppReportsHostPlatform() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app = SQApp("App");
+        if (app.getPlatformName() == "Windows") throw "wrong platform";
+        local caught = false;
+        try { app.getPlatformName(1); } catch (e) { caught = true; }
+        if (!caught) throw "platform arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testKeyHoldReportsDuration() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        if(app.isKeyDown(28,0)) throw "idle held";
+        suspend();
+        if(!app.isKeyDown(28,0) || app.isKeyDown(28,500)) throw "hold state";
+        suspend();
+        if(app.isKeyDown(28,0)) throw "released held";
+        local index = 0;
+        foreach(args in [[-1,0],[256,0],[28,-1],[28.5,0]]) {
+            local caught=false;
+            try { app.isKeyDown(args[0], args[1]); } catch(e) { caught=true; }
+            if(!caught) throw "case " + index + " accepted";
+            index += 1;
+        }
+        foreach(extra in [1, 3]) {
+            local caught=false;
+            try { extra == 1 ? app.isKeyDown(28) : app.isKeyDown(28, 0, 0); } catch(e) { caught=true; }
+            if(!caught) throw "arity accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        session.key(28, down: true)
+        XCTAssertEqual(try session.step(), .suspended)
+        session.key(28, down: false)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSoundGroupAcceptsVoicePriority() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSound("voice");
+        s.addSoundGroup("voice", 1000, 0);
+        s.addSoundGroup("voice", 1000, 0);
+        foreach (bad in [["", 0, 1], ["ok", 0, -1], ["ok", 0, 1001], ["ok"]]) {
+            local caught = false;
+            try { s.addSoundGroup(bad[0], bad[1], bad[2]); } catch (e) { caught = true; }
+            if (!caught) throw "invalid group accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteBlendModesCoverObservedConstants() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("blend"); s.createColor(2, 2, 1, 1, 1);
+        foreach (m in [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 17, 19, 20]) s.setBlendMode(m);
+        local caught = false;
+        try { s.setBlendMode(8); } catch (e) { caught = true; }
+        if (!caught) throw "linear dodge accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testRenderTargetStaysBlankUntilCopySupport() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local t = SQSpriteRenderTarget("surf");
+        t.create(320, 180, 0);
+        t.setDelayRendering(0); t.createCustomEffect("fx", 0); t.setCustomEffectParameter(0); t.setCopyTarget("other");
+        if (t.isCaptureEnabled() || t.isPlaying()) throw "capture phantom";
+        suspend();
+        foreach (bad in ["t.create(0, 10, 0)", "t.setDelayRendering(2)", "t.createCustomEffect(1, 0)"]) {
+            local caught = false;
+            try { compilestring("local t = SQSpriteRenderTarget(\"x\"); " + bad)(); } catch (e) { caught = true; }
+            if (!caught) throw "target input accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        let image = try session.render(width: 64, height: 64)
+        let pixels = Array(try XCTUnwrap(image.dataProvider?.data) as Data)
+        XCTAssertTrue(pixels.allSatisfy { $0 == 0 })
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testMovieValidatesAndCompletesInstantly() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local m = SQSprite("movie");
+        if (m.isPlaying()) throw "playing phantom";
+        m.setLoop(1); m.play(1); m.pause(); m.stop(); m.setVolume(0.5, 0, 0);
+        local badVolume = false;
+        try { m.setVolume(2000, 0, 0); } catch (e) { badVolume = true; }
+        if (!badVolume) throw "movie volume accepted";
+        local caught = false;
+        try { m.play(); } catch (e) { caught = true; }
+        if (!caught) throw "play arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testMaskSkipsSelfDrawAndLinksByName() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local m = SQSpriteMask("stencil");
+        m.setDiffuseOnly(1);
+        local s = SQSprite("masked"); s.createColor(4, 4, 1, 0, 0);
+        s.setMask("stencil");
+        local caught = false;
+        try { m.setDiffuseOnly(3); } catch (e) { caught = true; }
+        if (!caught) throw "diffuse arity accepted";
+        suspend();
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        let image = try session.render(width: 4, height: 4)
+        let pixels = Array(try XCTUnwrap(image.dataProvider?.data) as Data)
+        XCTAssertTrue(pixels.contains(255), "masked sprite went blank")
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testShaderEffectsValidateAndStayNeutral() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("fx"); s.createColor(4, 4, 1, 1, 1);
+        s.setShadingParameter(1, 0.5); s.setShadingPower(0.5, 0, 0);
+        s.setColorBalance(0, 0, 0, 0, 0); s.setBlur(0.5, 0, 0);
+        if (s.getShadingPower() != 0 || s.getShadingLevel() != 0) throw "effect defaults";
+        s.getColorBalance(); s.getLensCenter();
+        if (SQMATH_RET_1 != 0 || SQMATH_RET_2 != 0 || SQMATH_RET_3 != 0 || SQMATH_RET_4 != 0) throw "color slots";
+        s.setShadingPowerTimer(10);
+        if (s.getShadingPowerTimer() != 0) throw "timer moved";
+        local caught = false;
+        try { s.setShadingPower(0.5, 0, 0, 0, 0, 0, 0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "effect arity accepted";
+        caught = false;
+        try { s.setBlur(0.0 / 0.0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "nan accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testShakeValidatesVectorsAndStaysStill() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local a = Vector3D(); a.x = 4; a.y = -2;
+        local b = Vector3D(); b.y = 6;
+        local s = SQSprite("shaker"); s.createColor(2, 2, 1, 1, 1);
+        s.shake(a, b, 10, 0, 250, 0, 0); s.randomShake(a, b, 10, 0, 250, 0, 0);
+        if (s.isShaking()) throw "shaking phantom";
+        s.getMove(); if (SQMATH_RET_1 != 0 || SQMATH_RET_2 != 0) throw "moved";
+        local caught = false;
+        try { s.shake(a, b, 10, 0, 250, 0); } catch (e) { caught = true; }
+        if (!caught) throw "shake arity accepted";
+        caught = false;
+        try { a.x = 0.0 / 0.0; s.shake(a, b, 10, 0, 250, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "nan vector accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testCameraStoresVectorsAndStaysStill() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local c = SQCamera("main");
+        c.create(60, 1.78, 1, 1000); c.createOrtho(1024, 576, 1, 1000);
+        c.lookAt(0, 0, -5); c.setUp(0, 1, 0);
+        c.move3D(10, 20, 30); c.moveDelta(1, 2, 3); c.rotate(0, 90, 0);
+        c.getMove(); if (SQMATH_RET_1 != 11 || SQMATH_RET_2 != 22 || SQMATH_RET_3 != 33) throw "pos";
+        c.getRotate(); if (SQMATH_RET_1 != 0 || SQMATH_RET_2 != 90) throw "rot";
+        c.getLookAt(); if (SQMATH_RET_1 != 0 || SQMATH_RET_3 != -5) throw "look";
+        if (c.getFov() != 60 || c.isMoving() || c.isRotating()) throw "flags";
+        c.setFixedLookAt(1);
+        if (!c.isFixedLookAt()) throw "fixed";
+        c.setSceneCamera(); c.shake3D(1, 2, 3, 4, 5, 6, 7);
+        if (c.getMoveTimer() != 0) throw "timer";
+        local caught = false;
+        try { c.lookAt(0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "vec arity accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteSurfaceLinkKeepsOwnImage() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("linked"); s.createColor(4, 4, 1, 0, 0);
+        s.setSurface("suf_0"); s.setSurface("");
+        local caught = false;
+        try { s.setSurface(); } catch (e) { caught = true; }
+        if (!caught) throw "surface arity accepted";
+        suspend();
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        let image = try session.render(width: 4, height: 4)
+        let pixels = Array(try XCTUnwrap(image.dataProvider?.data) as Data)
+        XCTAssertTrue(pixels.contains(255), "linked sprite went blank")
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteBezierSlidesThroughPoints() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("curve"); s.createColor(2, 2, 1, 1, 1);
+        s.setBezier(0, 0); s.setBezier(10, 0, 0); s.setBezier(10, 10);
+        s.beginBezier(1000, 0); suspend();
+        s.getMove(); if (SQMATH_RET_1 != 5 || SQMATH_RET_2 != 0) throw "midpoint";
+        if (s.getBezierTimer() != 250) throw "timer";
+        s.setBezierTimer(1000);
+        s.getMove(); if (SQMATH_RET_1 != 10 || SQMATH_RET_2 != 10) throw "endpoint";
+        s.resetBezier();
+        if (s.getBezierTimer() != 0) throw "reset timer";
+        local caught = false;
+        try { s.beginBezier(-1, 0); } catch (e) { caught = true; }
+        if (!caught) throw "bad duration accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(elapsed: 0.25), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.25), .finished)
+    }
+    func testSpriteFilteringFlagRoundTrips() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("filter"); s.createColor(2, 2, 1, 1, 1);
+        s.setTextureFiltering(1); s.setTextureFiltering(0);
+        foreach (bad in [[2], [1, 2]]) {
+            local caught = false;
+            try { s.setTextureFiltering(bad[0], bad[1]); } catch (e) { caught = true; }
+            if (!caught) throw "filtering arity accepted";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteHoverNeedsMouseAndReportsEdges() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("hit");
+        s.createColor(10, 10, 1, 1, 1); s.move(5, 5, 0, 0);
+        if (s.isOver(0) || s.isDown(0) || s.isUp()) throw "hover without mouse";
+        if (s.isOver(1) || s.isDown(1)) throw "touch phantom";
+        suspend();
+        if (!s.isOver(0) || !s.isDown(0) || s.isUp()) throw "press state";
+        suspend();
+        if (!s.isOver(0) || s.isDown(0) || !s.isUp()) throw "release state";
+        suspend();
+        if (s.isOver(0) || s.isUp()) throw "hover after leave";
+        s.setErase(1);
+        suspend();
+        if (s.isOver(0)) throw "erased hover";
+        local caught = false;
+        try { s.isOver(); } catch (e) { caught = true; }
+        if (!caught) throw "arity0";
+        caught = false;
+        try { s.isOver(2); } catch (e) { caught = true; }
+        if (!caught) throw "flag range";
+        caught = false;
+        try { s.isOver(0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "arity2";
+        caught = false;
+        try { s.isUp(0); } catch (e) { caught = true; }
+        if (!caught) throw "up arity";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        session.mouseMove(x: 10, y: 10); session.key(251, down: true)
+        XCTAssertEqual(try session.step(), .suspended)
+        session.key(251, down: false)
+        XCTAssertEqual(try session.step(), .suspended)
+        session.mouseMove(x: 100, y: 100)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testMousePositionReportsHostPosition() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        app.getMouseMove();
+        if(SQMATH_RET_1!=0||SQMATH_RET_2!=0) throw "default mouse";
+        app.getCursorPosition();
+        if(SQMATH_RET_1!=0||SQMATH_RET_2!=0) throw "default cursor";
+        suspend();
+        app.getMouseMove();
+        if(SQMATH_RET_1!=123.5||SQMATH_RET_2!=456.25) throw "mouse position lost";
+        app.getCursorPosition();
+        if(SQMATH_RET_1!=123.5||SQMATH_RET_2!=456.25) throw "cursor follows mouse";
+        local caught=false; try { app.getMouseMove(1); } catch(e) { caught=true; }
+        if(!caught) throw "mouse args accepted";
+        caught=false; try { app.getCursorPosition(1); } catch(e) { caught=true; }
+        if(!caught) throw "cursor args accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        session.mouseMove(x: 123.5, y: 456.25)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testButtonDownReportsReleasedWithStrictValidation() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        if(typeof app.isButtonDown(0,4,0)!="bool" || app.isButtonDown(0,4,0)) throw "phantom press";
+        if(app.isButtonDown(15,131072,1)) throw "phantom press 2";
+        if(app.getGamepadButtonState(0,4)!=0) throw "gamepad parity";
+        foreach(args in [[-1,4,0],[16,4,0],[0,0,0],[0,262144,0],[0,4,2],[0,4],[0.5,4,0],[0,4,true]]) {
+            local caught=false;
+            try { app.isButtonDown(args[0], args[1], args[2]); } catch(e) { caught=true; }
+            if(!caught) throw "invalid button input accepted";
+        }
+        local extra=false;
+        try { app.isButtonDown(0,4,0,0); } catch(e) { extra=true; }
+        if(!extra) throw "extra button arg accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSoundGroupAndTypeVolumesFadeOnFrameClock() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        app.defineSoundGroup("se");
+        app.setSoundGroupVolume("se",0.5,0,0);
+        app.setSoundTypeVolume(2,0.5,0,0);
+        foreach(bad in [[2,2,0,0],[2,0.5,-1,0],[2,0.5,1000,61]]) {
+            local caught=false;
+            try { app.setSoundTypeVolume(bad[0],bad[1],bad[2],bad[3]); } catch(e) { caught=true; }
+            if(!caught) throw "invalid type volume accepted";
+        }
+        local unknown=false;
+        try { app.setSoundGroupVolume("nope",1,0,0); } catch(e) { unknown=true; }
+        if(!unknown) throw "unknown group accepted";
+        app.setSoundGroupVolume("se",1,1000,0);
+        app.setSoundTypeVolume(2,1,1000,1);
+        suspend();
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 1.0), .finished)
+    }
+    func testScriptFrameLimitCannotRatchetHostClock() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App"); app.setMaxFrameTime(0.25); suspend();
+        if(app.getFrameSpeed()<0.99) throw "host clock was clamped by the previous frame";
+        app.setMaxFrameTime(-1);
+        local caught=false; try { app.setMaxFrameTime(-2); } catch(e) { caught=true; }
+        if(!caught) throw "invalid frame limit accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(elapsed: 0.00025), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testFileReadsBoundsAndPathIsolation() throws {        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let root = base.appendingPathComponent("save")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let directories = """
+        local app=SQApp("App"), root=GetSavePathRoot();
+        if(app.createDirectory(root+"/common")!=0 || app.createDirectory(root+"/common")!=0) throw "directory creation failed";
+        local caught=false; try { app.createDirectory(root+"/../escape"); } catch(e) { caught=true; }
+        if(!caught) throw "unsafe directory accepted";
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(directories.utf8)), saveRoot: root).step(), .finished)
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("common").path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        var data = Data(); data.appendLE(Int32(-42)); data.appendLE(Float(1.5).bitPattern)
+        try data.write(to: root.appendingPathComponent("plain.bin"))
+        try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("escape").path, withDestinationPath: "/etc")
+        let source = """
+        local f = SQFile("read"), root = GetSavePathRoot();
+        if (f.open(root + "/missing", 0, 1) != -1) throw "missing encoded save reported present";
+        if (f.open(root + "/plain.bin", 0, 0) != 0) throw "open failed";
+        if (f.getFileSize() != 8 || f.readInteger() != -42 || f.readFloat() != 1.5) throw "numeric data differs";
+        local caught = false; try { f.readInteger(); } catch (e) { caught = true; }
+        if (!caught) throw "missing EOF error";
+        f.seekStart(4); if (f.readFloat() != 1.5) throw "seekStart failed";
+        f.seekEnd(-8); if (f.readInteger() != -42) throw "seekEnd failed";
+        f.seek(-4); if (f.readInteger() != -42) throw "relative seek failed";
+        f.close();
+        foreach (path in [root + "/../escape", root + "/escape/passwd", root + "/./plain.bin", root + "suffix/file", "/etc/passwd"]) {
+            caught = false; try { f.open(path, 0, 0); } catch (e) { caught = true; }
+            if (!caught) throw "unsafe path accepted";
+        }
+        local out=SQFile("write");
+        if(out.open(root+"/roundtrip.npf",1,1)!=0) throw "write open failed";
+        if(out.writeString("NPFS")!=0||out.writeInteger(-42)!=0||out.writeFloat(1.5)!=0||out.getFileSize()!=13) throw "write failed";
+        out.close();
+        if(out.open(root+"/roundtrip.npf",0,1)!=0||out.readString(0)!="NPFS"||out.readInteger()!=-42||out.readFloat()!=1.5) throw "save roundtrip failed";
+        out.close();
+        caught=false; try { out.open(root+"/plain.bin",2,0); } catch(e) { caught=true; }
+        if(!caught) throw "unsupported file mode accepted";
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root).step(), .finished)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("plain.bin")), data)
+    }
+    func testFileWriteTextAliasRoundTrips() throws {
+        // ponytail: SaveNutFunction.nut WriteSaveDataString calls SQFile.writeText; it must behave like writeString.
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let root = base.appendingPathComponent("save")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let source = """
+        local app = SQApp("App"), root = GetSavePathRoot();
+        if (app.createDirectory(root) != 0) throw "mkdir failed";
+        local f = SQFile("t");
+        if (f.open(root + "/text.npf", 1, 0) != 0) throw "write open failed";
+        if (f.writeText("hello") != 0) throw "writeText failed";
+        f.close();
+        if (f.open(root + "/text.npf", 0, 0) != 0 || f.readString(0) != "hello") throw "writeText roundtrip failed";
+        f.close();
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root).step(), .finished)
+    }
+    func testSaveSnapshotTrapsInsteadOfKillingSession() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let root = base.appendingPathComponent("save")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let source = """
+        if (CreateReferenceTable(function(o) {}, [1, 2]) != 0 || ClearReferenceTable() != 0) throw "reference stub";
+        local caught = false;
+        try { SerializeRootTable("f", function(a) {}, function(a) {}); } catch (e) { caught = true; }
+        if (!caught) throw "serialize accepted";
+        caught = false;
+        try { DeserializeRootTable("f", function(a) {}, function(a) {}, function(a) {}); } catch (e) { caught = true; }
+        if (!caught) throw "deserialize accepted";
+        local app = SQApp("App"), r = GetSavePathRoot();
+        if (app.createDirectory(r + "/slot") != 0) throw "mkdir";
+        local f = SQFile("w");
+        if (f.open(r + "/slot/x.npf", 1, 0) != 0 || f.writeInteger(7) != 0) throw "write";
+        f.close();
+        if (FileDelete(r + "/slot/x.npf") != 0) throw "delete";
+        if (FileDelete(r + "/slot/x.npf") != -1) throw "delete missing";
+        caught = false;
+        try { FileDelete(r + "/../escape"); } catch (e) { caught = true; }
+        if (!caught) throw "unsafe delete accepted";
+        suspend();
+        """
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testFileOpensArchivedResourcesReadOnly() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let voice = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0x03])
+        let entries = [("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8)), ("media/vc/sample.ogg", voice)]
+        try npkFixture(entries).write(to: root.appendingPathComponent("test.npk"))
+        let source = """
+        local f = SQFile("voice");
+        if (f.open("media/vc/sample.ogg", 0, 0) != 0) throw "resource open failed";
+        if (f.getFileSize() != 8) throw "resource size differs";
+        f.close();
+        if (f.open("media/vc/missing.ogg", 0, 0) != -1) throw "missing resource reported present";
+        local w = SQFile("write");
+        local caught = false;
+        try { w.open("media/vc/sample.ogg", 1, 0); } catch (e) { caught = true; }
+        if (!caught) throw "resource write accepted";
+        """
+        let saveRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: saveRoot) }
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8)), files: GameFiles(root: root), saveRoot: saveRoot).step(), .finished)
+    }
+    func testAudioUsesVerifiedResourceAndNativePlayback() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Silent PCM WAV generated here, half a second, mono, 8000 Hz.
+        var wav = Data("RIFF".utf8); wav.appendLE(UInt32(8036)); wav.append(Data("WAVEfmt ".utf8))
+        wav.appendLE(UInt32(16)); wav.appendLE(UInt16(1)); wav.appendLE(UInt16(1))
+        wav.appendLE(UInt32(8000)); wav.appendLE(UInt32(16000)); wav.appendLE(UInt16(2)); wav.appendLE(UInt16(16))
+        wav.append(Data("data".utf8)); wav.appendLE(UInt32(8000)); wav.append(Data(repeating: 0, count: 8000))
+        let entries = [("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8)), ("media/silence.wav", wav)]
+        try npkFixture(entries).write(to: root.appendingPathComponent("test.npk"))
+        let source = """
+        local s = SQSound("test"); s.setTimeScale(1); s.setType(0);
+        if (s.load("media/silence.wav") != 0) throw "load failed";
+        if (s.getTotalTime() != 500) throw "wrong duration";
+        s.setVolume(0, 0, 0); s.setPan(0.25, 0, 0);
+        if (s.getVolume() != 0 || s.getPan() != 0.25) throw "audio properties lost";
+        s.setLoop(1, 0, 0); s.play();
+        if (!s.isPlaying()) throw "not playing";
+        s.pause(); if (!s.isPaused() || s.isPlaying()) throw "pause failed";
+        s.onResume(); if (!s.isPlaying()) throw "resume failed";
+        s.stop(); if (s.isPlaying() || s.isPaused() || s.getDurationTime() != 0) throw "stop failed";
+        s.setLoop(-1, 10, 30); s.play(); suspend();
+        if (!s.isPlaying() || s.getDurationTime() > 100) throw "segment loop failed";
+        s.stop();
+        """
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)), files: GameFiles(root: root))
+        XCTAssertEqual(try session.step(), .suspended)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        XCTAssertEqual(try session.step(), .finished)
+        try npkFixture([entries[0]]).write(to: root.appendingPathComponent("test.npk"))
+        try npkFixture([entries[1]], badHash: true).write(to: root.appendingPathComponent("audio.npk"))
+        XCTAssertThrowsError(try ScriptSession(script: NutScript(Data("SQSound(\"test\").load(\"media/silence.wav\");".utf8)), files: GameFiles(root: root)).step()) {
+            XCTAssertTrue(String(describing: $0).contains("SHA-256"), String(describing: $0))
+        }
+    }
+}

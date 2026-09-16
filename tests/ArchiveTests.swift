@@ -43,6 +43,35 @@ final class ArchiveTests: XCTestCase {
         XCTAssertEqual(try a.read(a.entries[0]), content)
         XCTAssertEqual(try Data(contentsOf: a.url), bytes)
     }
+    func testTransformedWebPRequiresOptInAndFullDecode() throws {
+        // Generated 2x2 red image, no game content.
+        let image = Data(base64Encoded: "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoCAAIAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=")!
+        let url = folder.appendingPathComponent("cg-001.npk")
+        try npkFixture([("media/cg/test.png", image)], badHash: true).write(to: url)
+        let archive = try NPKArchive(url: url)
+        XCTAssertThrowsError(try archive.read(archive.entries[0])) {
+            XCTAssertTrue(String(describing: $0).contains("--allow-transformed-webp"), String(describing: $0))
+        }
+        XCTAssertEqual(try archive.read(archive.entries[0], allowTransformedWebP: true), image)
+        let files = try GameFiles(root: folder, allowTransformedWebP: true)
+        XCTAssertEqual(try files.read("media/cg/test.png"), image)
+        XCTAssertEqual(files.transformedResources, ["media/cg/test.png"])
+        var broken = image; broken[4] = 0
+        XCTAssertFalse(NPKArchive.isDecodableWebP(broken))
+        XCTAssertFalse(NPKArchive.isDecodableWebP(image.prefix(30)))
+        try npkFixture([("media/script/test.nut", image)], badHash: true).write(to: url)
+        let wrongKind = try NPKArchive(url: url)
+        XCTAssertThrowsError(try wrongKind.read(wrongKind.entries[0], allowTransformedWebP: true))
+    }
+    func testFontMappingsUseVerifiedRelativePaths() throws {
+        let url = folder.appendingPathComponent("test.npk")
+        for value in ["[Font]\nFace=\"media/font/a.ttf\"\n", "[Font]\nFace=\"../a.ttf\"\n", "[Font]\nFace=\"a.ttf\"\nFace=\"b.ttf\"\n"] {
+            try npkFixture([("setting.ini", Data(value.utf8))]).write(to: url)
+            let files = try GameFiles(root: folder)
+            if value.contains("media/font") { XCTAssertEqual(try files.fontFiles(), ["Face": "media/font/a.ttf"]) }
+            else { XCTAssertThrowsError(try files.fontFiles()) }
+        }
+    }
     func testEmptyFile() throws {
         let a = try archive(npkFixture([("empty.txt", Data())]))
         XCTAssertEqual(try a.read(a.entries[0]), Data())
@@ -86,6 +115,9 @@ final class ArchiveTests: XCTestCase {
         Answer = 0;
         IncludeFile("media/script/imported.nut");
         if (Answer != 43) { throw "include failed to execute in root"; }
+        Answer = 0;
+        Import("imported.nut");
+        if (Answer != 43) { throw "relative import did not use script root"; }
         if (GetScreenWidth() != 1024 || GetScreenHeight() != 576) { throw "wrong dimensions"; }
         """.utf8)).probe(execute: true, files: files)
         XCTAssertThrowsError(try files.read("../setting.ini"))

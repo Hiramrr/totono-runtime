@@ -24,12 +24,13 @@ public final class NutScript {
     public private(set) var nativeClosure = Data()
     public private(set) var trailerBytes = 0
     public private(set) var constantCount = 0
+    public private(set) var constants: [(String, String)] = []
     public let original: Data
     private var r: BinaryReader
     private var width = 4
     private var functionCount = 0
     public static let opcodeNames = [
-        "LINE", "LOAD", "LOADINT", "LOADFLOAT", "DLOAD", "TAILCALL", "CALL", "PREPCALL", "PREPCALLK", "GETK", "MOVE", "NEWSLOT", "DELETE", "SET", "GET", "EQ", "NE", "ARITH", "BITW", "RETURN", "LOADNULLS", "LOADROOTTABLE", "LOADBOOL", "DMOVE", "JMP", "JNZ", "JZ", "LOADFREEVAR", "VARGC", "GETVARGV", "NEWTABLE", "NEWARRAY", "APPENDARRAY", "GETPARENT", "COMPARITH", "COMPARITHL", "INC", "INCL", "PINC", "PINCL", "CMP", "EXISTS", "INSTANCEOF", "AND", "OR", "NEG", "NOT", "BWNOT", "CLOSURE", "YIELD", "RESUME", "FOREACH", "POSTFOREACH", "DELEGATE", "CLONE", "TYPEOF", "PUSHTRAP", "POPTRAP", "THROW", "CLASS", "NEWSLOTA"
+        "LINE", "LOAD", "LOADINT", "LOADFLOAT", "DLOAD", "TAILCALL", "CALL", "PREPCALL", "PREPCALLK", "GETK", "MOVE", "NEWSLOT", "DELETE", "SET", "GET", "EQ", "NE", "ARITH", "BITW", "RETURN", "LOADNULLS", "LOADROOTTABLE", "LOADBOOL", "DMOVE", "JMP", "JNZ", "JZ", "LOADFREEVAR", "VARGC", "GETVARGV", "NEWTABLE", "NEWARRAY", "APPENDARRAY", "GETPARENT", "COMPARITH", "COMPARITHL", "INC", "INCL", "PINC", "PINCL", "CMP", "EXISTS", "INSTANCEOF", "AND", "OR", "NEG", "NOT", "BWNOT", "CLOSURE", "YIELD", "RESUME", "FOREACH", "POSTFOREACH", "DELEGATE", "CLONE", "TYPEOF", "PUSHTRAP", "POPTRAP", "THROW", "CLASS", "NEWSLOTA", "MWARE_TOSTRING"
     ]
     public static func opcodeName(_ value: UInt8) -> String { Int(value) < opcodeNames.count ? opcodeNames[Int(value)] : String(format: "UNKNOWN_0x%02X", value) }
 
@@ -88,6 +89,7 @@ public final class NutScript {
                 case 0x08000010: value = try quoted(string(Int(r.integer(UInt32.self))))
                 default: throw PortError(String(format: "Unsupported SCRP constant type 0x%08X", type))
                 }
+                constants.append((name, value))
                 source += "getroottable()[\(quoted(name))] <- \(value);\n"
             }
             guard r.remaining == 0 else { throw PortError("Trailing bytes after SCRP constants") }
@@ -178,7 +180,7 @@ public final class NutScript {
             let header = "Script: \(fn.source)\nFunction: \(fn.name)"
             let rows = fn.instructions.enumerated().map { pc, i in
                 var note = ""
-                if [1, 4, 8, 9].contains(i.opcode), let literal = fn.literals[Int(i.a1)] {
+                if [1, 4, 8, 9, 15, 16].contains(i.opcode), Int(i.a1) < fn.literals.count, let literal = fn.literals[Int(i.a1)] {
                     note = " " + String(reflecting: literal)
                 }
                 if i.opcode == 4, let literal = fn.literals[Int(i.a3)] { note += " " + String(reflecting: literal) }
@@ -196,7 +198,7 @@ public final class NutScript {
     }
 }
 
-/// A diagnostic session, advanced explicitly to the next suspension. No frame clock yet.
+/// A persistent session. Each step advances native actions by the host-supplied frame time.
 public final class ScriptSession {
     public enum State { case suspended, finished }
     private let handle: OpaquePointer
@@ -207,6 +209,7 @@ public final class ScriptSession {
         let loader = files.map { ScriptLoader(files: $0) }
         self.loader = loader
         let resolution = try files?.screenSize() ?? (0, 0)
+        let fonts = try files?.fontFiles() ?? [:]
         let context = loader.map { Unmanaged.passUnretained($0).toOpaque() }
         var error = [CChar](repeating: 0, count: 16384)
         let data = script.nativeClosure
@@ -214,11 +217,30 @@ public final class ScriptSession {
             throw PortError("Squirrel session load failed\n" + String(cString: error))
         }
         handle = vm
-        root.standardizedFileURL.path.withCString { tn_session_set_save_root(vm, $0) }
+        tn_session_set_resource_loader(vm, loader == nil ? nil : loadResource)
+        for (face, path) in fonts { face.withCString { name in path.withCString { tn_session_add_font(vm, name, $0) } } }
+        root.standardizedFileURL.resolvingSymlinksInPath().path.withCString { tn_session_set_save_root(vm, $0) }
     }
     deinit { tn_session_close(handle); withExtendedLifetime(loader) {} }
+    public func requestClose() throws -> Bool {
+        var error = [CChar](repeating: 0, count: 4096)
+        let result = tn_session_request_close(handle, &error, error.count)
+        if result == 2 { throw PortError(String(cString: error)) }
+        return result == 1
+    }
+    public var spriteCount: Int { Int(tn_session_sprite_count(handle)) }
+    public var dump: String { String(cString: tn_session_dump(handle)) }
+    public func key(_ code: Int32, down: Bool) { tn_session_key(handle, code, down ? 1 : 0) }
+    public func mouseMove(x: Double, y: Double) { tn_session_mouse(handle, x, y) }
+    public func render(width: Int32, height: Int32) throws -> CGImage {
+        var error = [CChar](repeating: 0, count: 4096)
+        guard let image = tn_session_render(handle, width, height, &error, error.count) else { throw PortError(String(cString: error)) }
+        return image
+    }
     public var windowTitle: String { String(cString: tn_session_window_title(handle)) }
-    public func step() throws -> State {
+    public func step(elapsed: TimeInterval = 1.0 / 60.0) throws -> State {
+        guard elapsed.isFinite, elapsed >= 0, elapsed <= 60 else { throw PortError("Frame interval must be in 0...60 seconds") }
+        tn_session_frame_time(handle, elapsed)
         var error = [CChar](repeating: 0, count: 16384)
         switch tn_session_step(handle, &error, error.count) {
         case 0: return .finished
@@ -231,16 +253,35 @@ public final class ScriptSession {
 private final class ScriptLoader {
     let files: GameFiles
     init(files: GameFiles) { self.files = files }
+    func read(_ path: String) throws -> Data {
+        let path = try GamePath.normalize(path)
+        if files.files[path] != nil { return try files.read(path) }
+        return try files.read("media/script/" + path)
+    }
 }
 private let loadScript: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<Int>?, UnsafeMutablePointer<CChar>?, Int) -> UnsafeMutablePointer<UInt8>? = { context, path, size, error, capacity in
     guard let context, let path, let size else { return nil }
     do {
         let loader = Unmanaged<ScriptLoader>.fromOpaque(context).takeUnretainedValue()
-        let script = try NutScript(loader.files.read(String(cString: path)))
+        let script = try NutScript(loader.read(String(cString: path)))
         // Validate loading; the VM traps unsupported instructions if execution reaches them.
         try script.probe()
         let bytes = script.nativeClosure
         guard let output = malloc(bytes.count)?.assumingMemoryBound(to: UInt8.self) else { throw PortError("Script allocation failed") }
+        bytes.copyBytes(to: output, count: bytes.count); size.pointee = bytes.count
+        return output
+    } catch let problem {
+        if let error, capacity > 0 { String(describing: problem).withCString { _ = strncpy(error, $0, capacity - 1) }; error[capacity - 1] = 0 }
+        return nil
+    }
+}
+
+private let loadResource: TNLoadScript = { context, path, size, error, capacity in
+    guard let context, let path, let size else { return nil }
+    do {
+        let files = Unmanaged<ScriptLoader>.fromOpaque(context).takeUnretainedValue().files
+        let bytes = try files.read(String(cString: path))
+        guard let output = malloc(max(1, bytes.count))?.assumingMemoryBound(to: UInt8.self) else { throw PortError("Resource allocation failed") }
         bytes.copyBytes(to: output, count: bytes.count); size.pointee = bytes.count
         return output
     } catch let problem {

@@ -114,25 +114,77 @@ final class SaveTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let original = Data("previous save".utf8)
         try original.write(to: root.appendingPathComponent("frames.npf"))
+        // A snapshot that names a file which is not open for writing fails; the pending write must be dropped.
         let source = """
         local root = GetSavePathRoot(), f = SQFile("frames");
         if (f.open(root + "/frames.npf", 1, 1) != 0 || f.writeInteger(42) != 0) throw "write failed";
         local caught = false;
-        try { SerializeRootTable("frames", function(a) {}, function(a) {}); } catch(e) { caught = true; }
-        if (!caught) throw "snapshot unexpectedly succeeded";
+        try { SerializeRootTable("other", function(a) {}, function(a) {}); } catch(e) { caught = true; }
+        if (!caught) throw "snapshot of an unopened file succeeded";
         f.close();
         local g = SQFile("new");
         if (g.open(root + "/new.npf", 1, 1) != 0 || g.writeInteger(7) != 0) throw "second write failed";
         caught = false;
-        try { SerializeRootTable("new", function(a) {}, function(a) {}); } catch(e) { caught = true; }
-        if (!caught) throw "second snapshot unexpectedly succeeded";
+        try { SerializeRootTable("other", function(a) {}, function(a) {}); } catch(e) { caught = true; }
+        if (!caught) throw "second snapshot succeeded";
         g = null; collectgarbage();
         """
         let session = try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root)
         XCTAssertEqual(try session.step(), .finished)
-        XCTAssertTrue(session.saveError.contains("VM"))
+        XCTAssertTrue(session.saveError.contains("not open with the expected mode"), session.saveError)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("frames.npf")), original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("new.npf").path))
+    }
+    // The game's LoadVMState only resumes on 0 (SerializeRootTable's success value too); any other value shows the load-failed dialog.
+    func testSnapshotRoundtripReturnsZeroAndRestoresState() throws {
+        let save = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: save, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: save) }
+        let writer = """
+        class Box { value = 0; }
+        ::saved <- Box(); ::saved.value = 42; ::note <- "kept";
+        local f = SQFile("frames"), path = GetSavePathRoot() + "/frames.npf";
+        if(f.open(path, 1, 1) != 0) throw "open write";
+        if(SerializeRootTable("frames", function(o) : (f) { f.writeString("Box"); }, function(o) : (f) { f.writeInteger(o.value); }) != 0) throw "save must return 0";
+        f.close();
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(writer.utf8)), saveRoot: save).step(), .finished)
+        let reader = """
+        class Box { value = 0; }
+        local f = SQFile("frames"), path = GetSavePathRoot() + "/frames.npf";
+        if(f.open(path, 0, 1) != 0) throw "open read";
+        local result = DeserializeRootTable("frames", function() : (f) { if(f.readString(0) != "Box") throw "class"; return Box(); }, function(o) : (f) { o.value = f.readInteger(); }, function(o) {});
+        if(result != 0) throw "load must return 0, got " + result;
+        if(::saved.value != 42 || ::note != "kept") throw "state";
+        f.close();
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(reader.utf8)), saveRoot: save).step(), .finished)
+    }
+    // recreateNative hands back the live CNutFile (the open load file). Its saved fields describe the save-time
+    // handle (closed), so loading must not overwrite the live handle the reset callbacks read from.
+    func testSnapshotLoadKeepsLiveNutFileHandle() throws {
+        let save = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: save, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: save) }
+        let writer = """
+        class CNutFile { m_File = null; }
+        ::nutfile <- CNutFile();
+        local f = SQFile("frames"), path = GetSavePathRoot() + "/frames.npf";
+        if(f.open(path, 1, 1) != 0) throw "open write";
+        if(SerializeRootTable("frames", function(o) {}, function(o) {}) != 0) throw "save";
+        f.close();
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(writer.utf8)), saveRoot: save).step(), .finished)
+        let reader = """
+        class CNutFile { m_File = null; }
+        ::live <- CNutFile(); ::live.m_File = "open handle";
+        local f = SQFile("frames"), path = GetSavePathRoot() + "/frames.npf";
+        if(f.open(path, 0, 1) != 0) throw "open read";
+        if(DeserializeRootTable("frames", function() { return CNutFile(); }, function(o) {}, function(o) {}) != 0) throw "load";
+        if(::live.m_File != "open handle") throw "live handle overwritten by the snapshot: " + ::live.m_File;
+        f.close();
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(reader.utf8)), saveRoot: save).step(), .finished)
     }
     func testFramesSummaryDistinguishesSnapshotPresence() throws {
         var prefixOnly = Data("Version\0".utf8)

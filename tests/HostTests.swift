@@ -1007,4 +1007,63 @@ final class HostTests: XCTestCase {
             XCTAssertTrue(String(describing: $0).contains("SHA-256"), String(describing: $0))
         }
     }
+    // Restoring a save replays the stored seek position, which may be negative (unset) or past the end.
+    func testSoundSeekClampsToTheLoadedStream() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var wav = Data("RIFF".utf8); wav.appendLE(UInt32(8036)); wav.append(Data("WAVEfmt ".utf8))
+        wav.appendLE(UInt32(16)); wav.appendLE(UInt16(1)); wav.appendLE(UInt16(1))
+        wav.appendLE(UInt32(8000)); wav.appendLE(UInt32(16000)); wav.appendLE(UInt16(2)); wav.appendLE(UInt16(16))
+        wav.append(Data("data".utf8)); wav.appendLE(UInt32(8000)); wav.append(Data(repeating: 0, count: 8000))
+        try npkFixture([("setting.ini", Data("[Init]\nSCREEN_WIDTH=1024\nSCREEN_HEIGHT=576\n".utf8)), ("media/silence.wav", wav)]).write(to: root.appendingPathComponent("test.npk"))
+        let source = """
+        local s = SQSound("seeker");
+        if (s.load("media/silence.wav") != 0) throw "load failed";
+        s.seek(200); if (s.getDurationTime() != 200) throw "in-range seek lost";
+        s.seek(-1); if (s.getDurationTime() != 0) throw "negative seek not clamped to the start";
+        s.seek(999999); if (s.getDurationTime() != 500) throw "past-the-end seek not clamped to the end";
+        local caught = false;
+        try { s.seek(1.5); } catch (e) { caught = true; }
+        if (!caught) throw "float seek accepted";
+        """
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8)), files: GameFiles(root: root)).step(), .finished)
+    }
+    // CNutText.setFadeTimer forwards to SQText when a save is restored.
+    func testTextFadeTimerRestoresProgress() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local text = SQText("fade");
+        text.fade(0, 1000, 0); text.setFadeTimer(250);
+        if (text.getFadeTimer() != 250 || text.getFade() != 0.75) throw "timer restore";
+        foreach (bad in [-1, 1e309]) {
+            local caught = false;
+            try { text.setFadeTimer(bad); } catch (e) { caught = true; }
+            if (!caught || text.getFadeTimer() != 250) throw "bad timer accepted or state changed";
+        }
+        text.setFadeTimer(5000);
+        if (text.getFadeTimer() != 1000 || text.isFading() || text.getFade() != 0) throw "timer not clamped to the fade end";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    // Saving and restoring queries and replays every action timer on every native display object.
+    func testActionTimerFallbacksExistOnAllDisplayClasses() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        foreach (name in ["SQSprite", "SQText", "SQSpriteMask", "SQSpriteRenderTarget"]) {
+            local o = ::getroottable()[name]("timers");
+            foreach (kind in ["Move", "Scale", "Rotate", "Color", "Shake", "Transition", "Spline", "Bezier"]) {
+                local getter = "get" + kind + "Timer", setter = "set" + kind + "Timer";
+                if (!(getter in o) || !(setter in o)) throw name + " lacks " + kind + " timer";
+            }
+            if (o.getMoveTimer() != 0 || o.getShakeTimer() != 0) throw name + " timer default";
+        }
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    // The game's load error handler calls print(error); a missing global would hide the real error.
+    func testPrintGlobalAcceptsAnyValue() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        print("text"); print(5); print(1.5); print(null); print([1]); print({});
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
 }

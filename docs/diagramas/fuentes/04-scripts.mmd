@@ -1,0 +1,10 @@
+flowchart TB
+    NUT["Archivo .nut<br/>SCRP, FAFA, SQIR, TAIL"] --> SPLIT["Separar bytecode<br/>y constantes"]
+    SPLIT --> WIDEN["Ampliar enteros<br/>de 32 a 64 bits"]
+    SPLIT --> CONST["546 constantes SCRP<br/>-> tabla raíz"]
+    WIDEN --> READ["sq_readclosure"]
+    CONST --> RUN
+    READ --> RUN["Ejecutar en la<br/>VM Squirrel ARM64"]
+    RUN --> OP{"¿Opcode<br/>conocido?"}
+    OP -- "sí (incluye 0x3D<br/>MWARE_TOSTRING)" --> NAT["Llamadas a clases<br/>nativas SQ*"]
+    OP -- no --> FAIL["Error con script,<br/>línea y offset"]

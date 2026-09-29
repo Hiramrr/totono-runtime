@@ -1,0 +1,16 @@
+sequenceDiagram
+    autonumber
+    participant T as Timer AppKit (60 Hz)
+    participant S as ScriptSession
+    participant VM as VM Squirrel
+    participant N as Clases SQ* nativas
+    participant R as Render Core Graphics
+    participant V as Ventana
+    T->>S: tiempo real transcurrido (tope 60 s)
+    S->>N: avanzar fades, movimientos, volúmenes
+    S->>VM: sq_wakeupvm + input guardado
+    VM->>N: crear sprites, texto, sonidos...
+    VM-->>S: suspend (espera clic o tiempo)
+    S->>R: sprites por prioridad + texto
+    R->>V: CGImage 1024x576 escalado a 16:9
+    V-->>S: clics y teclas -> códigos DirectInput

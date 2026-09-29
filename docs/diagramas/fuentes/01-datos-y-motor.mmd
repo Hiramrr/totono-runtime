@@ -1,0 +1,6 @@
+flowchart TB
+    DATA["<b>Contenido del juego</b> (se usa tal cual)<br/>script.npk, cg-001.npk, voice.npk<br/>sound.npk, font.npk, patch/_base.npk"]
+    DATA -- "los scripts piden por nombre:<br/>crea un sprite, reproduce un sonido..." --> MW
+    DATA -- "las mismas peticiones,<br/>otra implementación" --> TT
+    MW["<b>Windows: motor Mware</b><br/>totono_en.exe + Mware.dll<br/>x86 32 bits, Direct3D 11, XAudio2, Win32<br/><i>no corre en Mac</i>"]
+    TT["<b>macOS: Totono Runtime</b><br/>YOU and ME and HER.app<br/>ARM64 nativo, Core Graphics, AVFoundation,<br/>AppKit, Core Text, GameController<br/><i>escrito desde cero</i>"]

@@ -1,0 +1,6 @@
+flowchart LR
+    A["1. Ejecutar<br/>--boot-steps"] --> B["2. Falla<br/>falta SQScene"]
+    B --> C["3. Estudiar<br/>disassemble"]
+    C --> D["4. Implementar<br/>solo lo observado"]
+    D --> E["5. Test<br/>sintético"]
+    E -- "el arranque avanza<br/>a la siguiente pieza" --> A

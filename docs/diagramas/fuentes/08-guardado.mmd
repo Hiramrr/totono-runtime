@@ -1,0 +1,9 @@
+flowchart TB
+    SLOT["Ranura de guardado<br/>~/Library/Application Support/Totono/Save"]
+    SLOT --> I["info.npf<br/>datos de la ranura"]
+    SLOT --> V["val.npf<br/>variables clave -> valor"]
+    SLOT --> T["thum.npf<br/>miniatura"]
+    SLOT --> F["frames.npf<br/>la VM completa, hasta 16 MiB"]
+    F --> MWCF["Contenedor MWCF<br/>bloques BLCK con Zstandard"]
+    MWCF --> G["Grafo de objetos etiquetados<br/>ROOT, STRI, FUNC, INST, TABL, CLOS, THRD..."]
+    G --> VM["Reconstruir la VM viva<br/>Serialize / DeserializeRootTable"]

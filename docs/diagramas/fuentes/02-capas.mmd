@@ -1,0 +1,17 @@
+flowchart TB
+    NPK[("Archivos .npk en disco<br/>AES-256, Zstandard, SHA-256 por recurso")]
+    A["1. Lector NPK3<br/>src/Archive/NPKArchive.swift"]
+    B["2. Sistema de archivos virtual<br/>une 8 paquetes, aplica el parche, normaliza rutas<br/>src/Filesystem/GameFiles.swift"]
+    C["3. Lector de scripts<br/>SCRP -> closure Squirrel de 64 bits<br/>src/Script/NutScript.swift"]
+    M["Recursos multimedia<br/>PNG / WebP, Ogg Vorbis, OTF/TTF<br/>bajo demanda"]
+    D["4. VM Squirrel 2.2.5 ARM64<br/>third_party/squirrel2"]
+    E["5. Capa Mware nativa<br/>SQApp, SQSprite, SQText, SQSound, SQFile...<br/>src/Native/*.cpp, *.mm"]
+    F["6. Frameworks de Apple<br/>Core Graphics, Core Text, AVFoundation, GameController"]
+    W["Ventana AppKit a 60 Hz<br/>src/Platform/macOS"]
+    NPK --> A --> B
+    B --> C --> D
+    B --> M
+    D -- llama --> E
+    M --> E
+    E --> F --> W
+    W -- "teclado, ratón y mando" --> D

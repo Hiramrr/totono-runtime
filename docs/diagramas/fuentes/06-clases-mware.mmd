@@ -1,0 +1,31 @@
+flowchart LR
+    subgraph W["Windows usaba"]
+        W1["Direct3D 11 + shaders"]
+        W2["GDI / MS PGothic"]
+        W3["XAudio2 + libvorbis"]
+        W4["%APPDATA%\Nitroplus"]
+        W5["Win32 + XInput"]
+        W6["MessageBox"]
+    end
+    subgraph S["Clase que ve el script"]
+        S1["SQSprite"]
+        S2["SQText"]
+        S3["SQSound"]
+        S4["SQFile"]
+        S5["SQApp"]
+        S6["showMessageBox"]
+    end
+    subgraph M["El Mac usa"]
+        M1["Core Graphics"]
+        M2["Core Text + Hiragino"]
+        M3["AVAudioPlayer"]
+        M4["Application Support/Totono"]
+        M5["AppKit + GameController"]
+        M6["NSAlert"]
+    end
+    W1 --- S1 --> M1
+    W2 --- S2 --> M2
+    W3 --- S3 --> M3
+    W4 --- S4 --> M4
+    W5 --- S5 --> M5
+    W6 --- S6 --> M6

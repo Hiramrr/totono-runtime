@@ -1,0 +1,13 @@
+flowchart TB
+    R["El script pide<br/>media\cg\bg\ttb01.png"] --> N["Normalizar ruta<br/>\ -> /, minúsculas, sin .."]
+    N --> P{"¿Existe en<br/>patch/*.npk?"}
+    P -- sí --> PA["Usar el parche"]
+    P -- no --> BA["Usar el paquete base"]
+    PA --> X["Descifrar AES-256-CBC"]
+    BA --> X
+    X --> Z["Descomprimir Zstandard<br/>si el segmento lo está"]
+    Z --> H{"¿SHA-256<br/>coincide?"}
+    H -- sí --> OK["Recurso entregado<br/>en memoria"]
+    H -- no --> W{"¿cg-001, media/cg,<br/>.png/.jpg y WebP<br/>completo y decodificable?"}
+    W -- "sí, opción WebP activa" --> OK
+    W -- no --> ERR["Error de integridad"]

@@ -24,6 +24,17 @@ struct SoundAction {
         from = value; target = destination; duration = milliseconds; elapsed = 0; tempo = (int)curve;
         if (duration == 0) value = target;
     }
+    void setElapsed(double milliseconds) {
+        if (milliseconds < 0 || milliseconds > 86400000) throw std::runtime_error("Invalid sound timer");
+        elapsed = duration > 0 ? std::min(milliseconds, duration) : milliseconds;
+        if (duration > 0) {
+            double factor = elapsed / duration;
+            if (tempo == 0 || tempo == 4) { }
+            else if (tempo & 1) factor *= factor;
+            else factor = 1 - (1 - factor) * (1 - factor);
+            value = from + (target - from) * factor;
+        }
+    }
     bool advance(double milliseconds) {
         if (elapsed >= duration) return false;
         elapsed = std::min(duration, elapsed + milliseconds);
@@ -54,6 +65,11 @@ struct Sound {
     int type = -1;
     int loopCount = 1, repeats = 0;
     double loopStart = 0, loopEnd = 0;
+    // ponytail: effect/analysis parameters are validated and stored; no DSP or PCM metering yet.
+    double echoMix = 0, echoFeedback = 0, echoLeftDelay = 0, echoRightDelay = 0;
+    SQInteger echoPanDelay = 0, reverbType = 0;
+    double fadeInTime = 0, fadeOutTime = 0;
+    SQInteger fadeInTempo = 0, fadeOutTempo = 0;
     NSTimer *loopTimer = nil;
     ~Sound() { [loopTimer invalidate]; [player stop]; if(registry)registry->erase(std::remove(registry->begin(),registry->end(),this),registry->end()); }
     void updateLoop() {
@@ -91,6 +107,16 @@ double number(HSQUIRRELVM vm, int n) {
     SQFloat value;
     if ((sq_gettype(vm, n) != OT_FLOAT && sq_gettype(vm, n) != OT_INTEGER) || SQ_FAILED(sq_getfloat(vm, n, &value)) || !std::isfinite(value)) throw std::runtime_error("Expected finite number");
     return value;
+}
+double optNumber(HSQUIRRELVM vm, int n, double def) {
+    if (sq_gettype(vm, n) == OT_NULL) return def;
+    return number(vm, n);
+}
+float clampRate(double value) {
+    if (!std::isfinite(value)) return 1.0f;
+    if (value < 0.5) return 0.5f;
+    if (value > 2.0) return 2.0f;
+    return (float)value;
 }
 SQInteger construct(HSQUIRRELVM vm) {
     args(vm, 1); auto name = text(vm, 2);
@@ -158,7 +184,7 @@ SQInteger load(HSQUIRRELVM vm) {
         }
         AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:data error:&error];
         if (!p) throw std::runtime_error(error ? [[error localizedDescription] UTF8String] : "Audio decoding failed");
-        p.enableRate = YES; p.rate = s.frequency.value;
+        p.enableRate = YES; p.rate = clampRate(s.frequency.value);
         [s.player stop]; s.player = p; s.paused = false; [s.loopTimer invalidate]; s.loopTimer = nil; s.loopStart = 0; s.loopEnd = 0; s.loopCount = 1; s.repeats = 0; s.applyVolume(); s.player.pan = s.pan.value;
     }
     sq_pushinteger(vm, 0); return 1;
@@ -185,7 +211,7 @@ SQInteger loop(HSQUIRRELVM vm) {
     if (p.playing) s.startLoopTimer(); return 0;
 }
 SQInteger volume(HSQUIRRELVM vm) {
-    args(vm, 3); auto value = number(vm, 2), duration = number(vm, 3), tempo = number(vm, 4);
+    args(vm, 3); auto value = number(vm, 2), duration = optNumber(vm, 3, 0), tempo = optNumber(vm, 4, 0);
     if (value < 0 || value > 1) throw std::runtime_error("Sound volume outside 0...1");
     auto &s = sound(vm);
     s.volume.set(value, duration, tempo); s.applyVolume();
@@ -206,19 +232,72 @@ SQInteger pan(HSQUIRRELVM vm) {
     args(vm, 3); auto value = number(vm, 2);
     if (value < -1 || value > 1) throw std::runtime_error("Sound pan outside -1...1");
     auto &s = sound(vm);
-    s.pan.set(value, number(vm, 3), number(vm, 4)); s.player.pan = s.pan.value; return 0;
+    s.pan.set(value, optNumber(vm, 3, 0), optNumber(vm, 4, 0)); s.player.pan = s.pan.value; return 0;
 }
-// The title requests only normal playback frequency, including timed 1 -> 1 actions.
+// The title requests normal playback frequency as 0 (= 1.0 default, e.g. MusicStart)
+// alongside timed slides. Observed game values go down to 50/1000 = 0.05
+// (a1171, a7211, a3124, e11xx), below the AVAudioPlayer 0.5...2.0 rate range,
+// so accept a wider range and clamp only the actual playback rate.
 SQInteger frequency(HSQUIRRELVM vm) {
-    args(vm, 3); auto value = number(vm, 2), duration = number(vm, 3), tempo = number(vm, 4);
+    args(vm, 3); auto value = number(vm, 2), duration = optNumber(vm, 3, 0), tempo = optNumber(vm, 4, 0);
     auto &s = sound(vm);
-    if (!std::isfinite(value) || value < 0.5 || value > 2.0 || duration < 0 || duration > 86400000 || tempo != std::floor(tempo) || tempo < 0 || tempo > 60)
-        throw std::runtime_error("Sound frequency outside 0.5...2.0 or invalid duration");
+    if (value == 0) value = 1;
+    if (!std::isfinite(value) || value < 0.01 || value > 8.0 || duration < 0 || duration > 86400000 || tempo != std::floor(tempo) || tempo < 0 || tempo > 60)
+        throw std::runtime_error("Sound frequency outside 0.01...8.0 or invalid duration");
     s.frequency.set(value, duration, tempo);
-    if (s.player) { s.player.enableRate = YES; s.player.rate = s.frequency.value; }
+    if (s.player) { s.player.enableRate = YES; s.player.rate = clampRate(s.frequency.value); }
     return 0;
 }
 SQInteger getFrequency(HSQUIRRELVM vm) { args(vm, 0); sq_pushfloat(vm, sound(vm).frequency.value); return 1; }
+SQInteger seek(HSQUIRRELVM vm) {
+    args(vm, 1);
+    SQInteger value;
+    if (sq_gettype(vm, 2) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &value))) throw std::runtime_error("Sound seek expects one integer position");
+    auto p = player(vm);
+    // Restoring a save replays the stored position, which can be negative (unset) or past the end; clamp to the stream.
+    p.currentTime = std::max(0.0, std::min<double>(value / 1000.0, p.duration));
+    return 0;
+}
+SQInteger setEcho(HSQUIRRELVM vm) {
+    args(vm, 5);
+    auto &s = sound(vm);
+    s.echoMix = number(vm, 2); s.echoFeedback = number(vm, 3);
+    s.echoLeftDelay = number(vm, 4); s.echoRightDelay = number(vm, 5);
+    if (sq_gettype(vm, 6) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 6, &s.echoPanDelay)))
+        throw std::runtime_error("Sound echo pan delay must be an integer");
+    return 0;
+}
+SQInteger setPresetReverb(HSQUIRRELVM vm) {
+    args(vm, 1);
+    auto &s = sound(vm);
+    if (sq_gettype(vm, 2) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &s.reverbType)))
+        throw std::runtime_error("Sound reverb type must be an integer");
+    return 0;
+}
+SQInteger setVolumeControlFadeTime(HSQUIRRELVM vm) {
+    args(vm, 4);
+    auto &s = sound(vm);
+    s.fadeInTime = number(vm, 2);
+    if (sq_gettype(vm, 3) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 3, &s.fadeInTempo)))
+        throw std::runtime_error("Sound fade-in tempo must be an integer");
+    s.fadeOutTime = number(vm, 4);
+    if (sq_gettype(vm, 5) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 5, &s.fadeOutTempo)))
+        throw std::runtime_error("Sound fade-out tempo must be an integer");
+    if (s.fadeInTime < 0 || s.fadeOutTime < 0) throw std::runtime_error("Negative sound control fade time");
+    return 0;
+}
+template<SoundAction Sound::*action> SQInteger setActionTimer(HSQUIRRELVM vm) {
+    args(vm, 1); auto &s = sound(vm); (s.*action).setElapsed(number(vm, 2));
+    if (action == &Sound::volume) s.applyVolume();
+    else if (action == &Sound::pan) { if (s.player) s.player.pan = (s.*action).value; }
+    else if (s.player) s.player.rate = clampRate((s.*action).value);
+    return 0;
+}
+template<SoundAction Sound::*action> SQInteger getActionTimer(HSQUIRRELVM vm) {
+    args(vm, 0); sq_pushinteger(vm, (SQInteger)(sound(vm).*action).elapsed); return 1;
+}
+SQInteger getAmplitude(HSQUIRRELVM vm) { args(vm, 0); sound(vm); sq_pushfloat(vm, 0); return 1; }
+SQInteger getPulse(HSQUIRRELVM vm) { args(vm, 0); sound(vm); sq_pushinteger(vm, 0); return 1; }
 
 SQInteger addGroup(HSQUIRRELVM vm) {
     args(vm,3); std::string name=text(vm,2);
@@ -251,15 +330,21 @@ void tn_advance_sounds(HSQUIRRELVM vm, double seconds) {
         auto &s = *static_cast<Sound *>(pointer);
         // ponytail: frame-rate property steps; use PCM ramps if audible stepping occurs.
         double milliseconds = seconds * 1000 * s.timeScale;
-        if (s.volume.advance(milliseconds)) s.applyVolume();
+        if (s.volume.advance(milliseconds)) {
+            s.applyVolume();
+            if (s.volume.target == 0 && s.volume.elapsed >= s.volume.duration) {
+                [s.player stop]; s.player.currentTime = 0; s.paused = false;
+                [s.loopTimer invalidate]; s.loopTimer = nil;
+            }
+        }
         if (s.pan.advance(milliseconds)) s.player.pan = s.pan.value;
-        if (s.frequency.advance(milliseconds) && s.player) s.player.rate = s.frequency.value;
+        if (s.frequency.advance(milliseconds) && s.player) s.player.rate = clampRate(s.frequency.value);
     }
 }
 void tn_register_sound(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQSound", -1); sq_newclass(vm, SQFalse); sq_settypetag(vm, -1, &soundTag);
     struct Method { const char *name; SQFUNCTION function; };
-    const Method methods[] = {{"constructor", checked<construct>}, {"create", checked<load>}, {"load", checked<load>}, {"play", checked<play>}, {"stop", checked<stop>}, {"pause", checked<pause>}, {"onResume", checked<resume>}, {"isPlaying", checked<playing>}, {"isPaused", checked<paused>}, {"addSoundGroup", checked<addGroup>}, {"setType", checked<setType>}, {"setTimeScale", checked<timeScale>}, {"setLoop", checked<loop>}, {"setVolume", checked<volume>}, {"getVolume", checked<getVolume>}, {"setFrequency", checked<frequency>}, {"getFrequency", checked<getFrequency>}, {"setPan", checked<pan>}, {"getPan", checked<getPan>}, {"getDurationTime", checked<time<0>>}, {"getRemainTime", checked<time<1>>}, {"getTotalTime", checked<time<2>>}};
+    const Method methods[] = {{"constructor", checked<construct>}, {"create", checked<load>}, {"load", checked<load>}, {"play", checked<play>}, {"stop", checked<stop>}, {"pause", checked<pause>}, {"onResume", checked<resume>}, {"isPlaying", checked<playing>}, {"isPaused", checked<paused>}, {"addSoundGroup", checked<addGroup>}, {"setType", checked<setType>}, {"setTimeScale", checked<timeScale>}, {"setLoop", checked<loop>}, {"setVolume", checked<volume>}, {"getVolume", checked<getVolume>}, {"setFrequency", checked<frequency>}, {"getFrequency", checked<getFrequency>}, {"setPan", checked<pan>}, {"getPan", checked<getPan>}, {"seek", checked<seek>}, {"setEcho", checked<setEcho>}, {"setPresetReverb", checked<setPresetReverb>}, {"setVolumeControlFadeTime", checked<setVolumeControlFadeTime>}, {"setVolumeTimer", checked<setActionTimer<&Sound::volume>>}, {"getVolumeTimer", checked<getActionTimer<&Sound::volume>>}, {"setPanTimer", checked<setActionTimer<&Sound::pan>>}, {"getPanTimer", checked<getActionTimer<&Sound::pan>>}, {"setFrequencyTimer", checked<setActionTimer<&Sound::frequency>>}, {"getFrequencyTimer", checked<getActionTimer<&Sound::frequency>>}, {"getAmplitude", checked<getAmplitude>}, {"getPulse", checked<getPulse>}, {"getDurationTime", checked<time<0>>}, {"getRemainTime", checked<time<1>>}, {"getTotalTime", checked<time<2>>}};
     for (auto method : methods) { sq_pushstring(vm, method.name, -1); sq_newclosure(vm, method.function, 0); sq_newslot(vm, -3, SQFalse); }
     sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
 }

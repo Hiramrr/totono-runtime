@@ -22,6 +22,48 @@ final class HostTests: XCTestCase {
         XCTAssertTrue(stride(from: 0, to: pixels.count, by: 4).contains { pixels[$0] > 0 || pixels[$0 + 1] > 0 || pixels[$0 + 2] > 0 })
         XCTAssertEqual(try session.step(), .finished)
     }
+    func testSoundEffectsAndActionTimersValidate() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSound("fx2");
+        s.setEcho(0.5, 0.3, 10, 12, 0); s.setPresetReverb(1);
+        s.setVolumeControlFadeTime(100, 0, 200, 0);
+        s.setVolume(0.5, 1000, 0); s.setVolumeTimer(500);
+        if (s.getVolumeTimer() != 500 || s.getVolume() != 0.75) throw "volume timer";
+        s.setPan(0.5, 1000, 0); s.setPanTimer(250);
+        if (s.getPanTimer() != 250) throw "pan timer";
+        s.setFrequency(1.5, 1000, 0); s.setFrequencyTimer(1000);
+        if (s.getFrequencyTimer() != 1000 || s.getFrequency() != 1.5) throw "frequency timer";
+        if (s.getAmplitude() != 0 || s.getPulse() != 0) throw "analysis defaults";
+        local caught = false;
+        try { s.setEcho(0, 0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "echo arity accepted";
+        caught = false;
+        try { s.setEcho(0.0 / 0.0, 0, 0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "nan echo accepted";
+        caught = false;
+        try { s.setPresetReverb("hall"); } catch (e) { caught = true; }
+        if (!caught) throw "string reverb accepted";
+        caught = false;
+        try { s.setVolumeTimer(-1); } catch (e) { caught = true; }
+        if (!caught) throw "negative timer accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSoundSeekValidatesWithoutLoadedStream() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSound("seeker");
+        local caught = false;
+        try { s.seek(); } catch (e) { caught = true; }
+        if (!caught) throw "seek arity accepted";
+        caught = false;
+        try { s.seek(1.5); } catch (e) { caught = true; }
+        if (!caught) throw "float seek accepted";
+        caught = false;
+        try { s.seek(0); } catch (e) { caught = true; }
+        if (!caught) throw "unloaded seek accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .finished)
+    }
     func testSoundFrequencySlidesPlaybackRate() throws {
         let session = try ScriptSession(script: NutScript(Data("""
         local s = SQSound("pitch");
@@ -29,10 +71,23 @@ final class HostTests: XCTestCase {
         if (s.getFrequency() != 0.6) throw "rate lost";
         s.setFrequency(1, 1000, 0); suspend();
         if (s.getFrequency() != 0.8) throw "rate slide";
-        foreach (bad in [[0.4, 0, 0], [2.5, 0, 0], [1, -1, 0], [1, 0, 61]]) {
+        s.setFrequency(0, 0, 0);
+        if (s.getFrequency() != 1) throw "default rate lost";
+        // Observed game values go down to 50/1000 = 0.05 (a1171 MusicStart 400/1000 = 0.4);
+        // the original engine accepts them, AVAudioPlayer only clamps playback.
+        foreach (good in [0.05, 0.1, 0.3, 0.4]) {
+            s.setFrequency(good, 0, 0);
+            if (s.getFrequency() != good) throw "game rate rejected";
+        }
+        s.setFrequency(0.4, 0, null);
+        if (s.getFrequency() != 0.4) throw "null tempo rejected";
+        s.setFrequency(0.4, null, null);
+        if (s.getFrequency() != 0.4) throw "null duration rejected";
+        s.setFrequency(1, 0, 0);
+        foreach (bad in [[0.005, 0, 0], [10, 0, 0], [1, -1, 0], [1, 0, 61]]) {
             local caught = false;
             try { s.setFrequency(bad[0], bad[1], bad[2]); } catch (e) { caught = true; }
-            if (!caught || s.getFrequency() != 0.8) throw "invalid rate accepted";
+            if (!caught || s.getFrequency() != 1) throw "invalid rate accepted";
         }
         """.utf8)))
         XCTAssertEqual(try session.step(), .suspended)
@@ -56,7 +111,7 @@ final class HostTests: XCTestCase {
         if (sound.getVolume()!=0.5) throw "immediate volume did not cancel fade";
         if (other.getPan()!=1) throw "pan endpoint";
         local rejected = false;
-        try { other.setFrequency(3,0,0); } catch(e) { rejected = true; }
+        try { other.setFrequency(10,0,0); } catch(e) { rejected = true; }
         if (!rejected) throw "unsupported frequency accepted";
         rejected = false;
         try { other.setPan(2,0,0); } catch(e) { rejected = true; }
@@ -245,6 +300,9 @@ final class HostTests: XCTestCase {
         }
         sprite.setFadeTimer(1000);
         if(sprite.getFadeTimer()!=1000 || sprite.isFading()) throw "endpoint";
+        // Observed game value a3152b:658 Fade(1000,2000) -> 2000/1000 = 2.0; original accepts, host clamps render.
+        sprite.fade(2.0,0,0); sprite.fade(2.0,0,null);
+        if(sprite.getFade()!=2.0) throw "game fade rejected";
         """.utf8)))
         XCTAssertEqual(try session.step(), .suspended)
         XCTAssertEqual(try session.step(), .finished)
@@ -587,6 +645,43 @@ final class HostTests: XCTestCase {
         """.utf8)))
         XCTAssertEqual(try session.step(), .finished)
     }
+    func testSpriteCameraAssociationValidatesAndStays2D() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("cam"); s.createColor(4, 4, 1, 1, 1);
+        s.setCamera("CL", 0, 35); s.setCamera(null, 0, 0);
+        s.setCamera("CL", 10, -1000);
+        local caught = false;
+        try { s.setCamera("", 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "empty camera accepted";
+        caught = false;
+        try { s.setCamera("CL", 0); } catch (e) { caught = true; }
+        if (!caught) throw "camera arity accepted";
+        caught = false;
+        try { s.setCamera("CL", 0.0 / 0.0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "nan depth accepted";
+        suspend();
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        let image = try session.render(width: 4, height: 4)
+        XCTAssertEqual(image.width, 4)
+        XCTAssertEqual(try session.step(), .finished)
+    }
+    func testSpriteMove3DSlidesXYAndStays2D() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local s = SQSprite("m3"); s.createColor(2, 2, 1, 1, 1);
+        s.move3D(10, 20, -5, 1000, 0); suspend();
+        s.getMove(); if (SQMATH_RET_1 != 5 || SQMATH_RET_2 != 10) throw "midpoint";
+        if (!s.isMoving()) throw "moving flag";
+        local caught = false;
+        try { s.move3D(0, 0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "move3D arity accepted";
+        caught = false;
+        try { s.move3D(0.0 / 0.0, 0, 0, 0, 0); } catch (e) { caught = true; }
+        if (!caught) throw "nan accepted";
+        """.utf8)))
+        XCTAssertEqual(try session.step(elapsed: 0.5), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.5), .finished)
+    }
     func testSpriteSurfaceLinkKeepsOwnImage() throws {
         let session = try ScriptSession(script: NutScript(Data("""
         local s = SQSprite("linked"); s.createColor(4, 4, 1, 0, 0);
@@ -799,12 +894,34 @@ final class HostTests: XCTestCase {
         """
         XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root).step(), .finished)
     }
+    func testReferenceTableDefaultsNonInstancesWithoutCallingFactory() throws {
+        let source = """
+        class Probe {};
+        ::refSeen <- [];
+        local factory = function(o) { ::refSeen.append(1); return 7; };
+        if (CreateReferenceTable(factory, [10, "s", null, {a=1}, [1]]) != 0) throw "all-plain rejected";
+        if (::refSeen.len() != 0) throw "factory called for non-instances";
+        if (ClearReferenceTable() != 0) throw "clear";
+        local inst = Probe();
+        if (CreateReferenceTable(factory, [inst]) != 0 || ::refSeen.len() != 1) throw "instance skipped";
+        if (ClearReferenceTable() != 0) throw "clear2";
+        """;
+        XCTAssertEqual(try ScriptSession(script: NutScript(Data(source.utf8))).step(), .finished)
+    }
     func testSaveSnapshotTrapsInsteadOfKillingSession() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
         let root = base.appendingPathComponent("save")
         defer { try? FileManager.default.removeItem(at: base) }
         let source = """
-        if (CreateReferenceTable(function(o) {}, [1, 2]) != 0 || ClearReferenceTable() != 0) throw "reference stub";
+        ::refCalls <- 0;
+        local countFac = function(o) { ::refCalls++; return 1; };
+        if (CreateReferenceTable(countFac, [{v=10}, {v=20}]) != 0 || ::refCalls != 0) throw "reference stub";
+        class RefProbe {};
+        if (CreateReferenceTable(countFac, [RefProbe()]) != 0 || ::refCalls != 1) throw "instance factory";
+        if (ClearReferenceTable() != 0) throw "clear";
+        local badCaught = false;
+        try { CreateReferenceTable(function(o) { return null; }, [RefProbe()]); } catch (e) { badCaught = true; }
+        if (!badCaught) throw "bad factory result accepted";
         local caught = false;
         try { SerializeRootTable("f", function(a) {}, function(a) {}); } catch (e) { caught = true; }
         if (!caught) throw "serialize accepted";
@@ -873,12 +990,17 @@ final class HostTests: XCTestCase {
         s.stop(); if (s.isPlaying() || s.isPaused() || s.getDurationTime() != 0) throw "stop failed";
         s.setLoop(-1, 10, 30); s.play(); suspend();
         if (!s.isPlaying() || s.getDurationTime() > 100) throw "segment loop failed";
-        s.stop();
+        s.setVolume(1, 0, 0); s.setVolume(0, 300, 0); suspend();
+        if (!s.isPlaying()) throw "fade stopped before its endpoint";
+        suspend();
+        if (s.isPlaying()) throw "faded loop never stopped";
         """
         let session = try ScriptSession(script: NutScript(Data(source.utf8)), files: GameFiles(root: root))
         XCTAssertEqual(try session.step(), .suspended)
         RunLoop.main.run(until: Date().addingTimeInterval(0.12))
-        XCTAssertEqual(try session.step(), .finished)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.15), .suspended)
+        XCTAssertEqual(try session.step(elapsed: 0.15), .finished)
         try npkFixture([entries[0]]).write(to: root.appendingPathComponent("test.npk"))
         try npkFixture([entries[1]], badHash: true).write(to: root.appendingPathComponent("audio.npk"))
         XCTAssertThrowsError(try ScriptSession(script: NutScript(Data("SQSound(\"test\").load(\"media/silence.wav\");".utf8)), files: GameFiles(root: root)).step()) {

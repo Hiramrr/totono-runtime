@@ -160,6 +160,13 @@ SQInteger fade(HSQUIRRELVM vm) {
 SQInteger getFade(HSQUIRRELVM vm) { args(vm, 0); sq_pushfloat(vm, text(vm).alpha); return 1; }
 SQInteger isFading(HSQUIRRELVM vm) { args(vm, 0); auto &value = text(vm); sq_pushbool(vm, value.fadeElapsed < value.fadeDuration); return 1; }
 SQInteger getFadeTimer(HSQUIRRELVM vm) { args(vm, 0); sq_pushinteger(vm, text(vm).fadeElapsed); return 1; }
+SQInteger setFadeTimer(HSQUIRRELVM vm) {
+    args(vm, 1); auto elapsed = number(vm, 2); auto &value = text(vm);
+    if (!std::isfinite(elapsed) || elapsed < 0) throw std::runtime_error("Invalid text fade timer");
+    value.fadeElapsed = std::min<double>(elapsed, value.fadeDuration);
+    value.alpha = value.fadeFrom + (value.fadeTarget - value.fadeFrom) * (value.fadeDuration > 0 ? tempoProgress(value.fadeTempo, value.fadeElapsed / value.fadeDuration) : 1);
+    return 0;
+}
 SQInteger move(HSQUIRRELVM vm) {
     args(vm, 4); auto x = number(vm, 2), y = number(vm, 3); auto duration = number(vm, 4); auto curve = tempo(vm, 5);
     if (duration < 0 || duration > 86400000) throw std::runtime_error("Invalid text move");
@@ -298,6 +305,7 @@ SQInteger getCharacterRect(HSQUIRRELVM vm) {
 template<SQFUNCTION function> SQInteger checked(HSQUIRRELVM vm) { try { return function(vm); } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); } }
 }
 
+void tn_add_state_fallbacks(HSQUIRRELVM vm);
 void tn_register_text(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQText", -1); sq_newclass(vm, SQFalse); sq_settypetag(vm, -1, &textTag);
     struct Method { const char *name; SQFUNCTION function; };
@@ -318,9 +326,10 @@ void tn_register_text(HSQUIRRELVM vm) {
         {"isMoving", checked<isMoving>}, {"isScaling", checked<isScaling>}, {"isRotating", checked<isRotating>}, {"isTransitioning", checked<inactive>}, {"isShaking", checked<inactive>},
         {"setCenter", checked<setCenter>}, {"setPivot", checked<setPivot>}, {"setOriginCoord", checked<setOriginCoord>}, {"setBlendMode", checked<setBlendMode>},
         {"setTimeScale", checked<timeScale>}, {"getString", checked<getString>},
-        {"fade", checked<fade>}, {"getFade", checked<getFade>}, {"isFading", checked<isFading>}, {"getFadeTimer", checked<getFadeTimer>}
+        {"fade", checked<fade>}, {"getFade", checked<getFade>}, {"isFading", checked<isFading>}, {"getFadeTimer", checked<getFadeTimer>}, {"setFadeTimer", checked<setFadeTimer>}
     };
     for (auto method : methods) { sq_pushstring(vm, method.name, -1); sq_newclosure(vm, method.function, 0); sq_newslot(vm, -3, SQFalse); }
+    tn_add_state_fallbacks(vm);
     sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
 }
 

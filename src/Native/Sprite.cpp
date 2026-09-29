@@ -28,10 +28,10 @@ char maskTag;
 struct Sprite {
     std::vector<void *> *registry;
     std::string name;
-    double width = 0, height = 0, x = 0, y = 0, alpha = 1, scaleX = 1, scaleY = 1, timeScale = 1, pivotX = 0, pivotY = 0;
+    double width = 0, height = 0, x = 0, y = 0, z = 0, alpha = 1, scaleX = 1, scaleY = 1, timeScale = 1, pivotX = 0, pivotY = 0;
     double fadeFrom=1,fadeTarget=1,fadeDuration=0,fadeElapsed=0;
     int fadeTempo=0;
-    double moveFromX=0,moveFromY=0,moveTargetX=0,moveTargetY=0,moveDuration=0,moveElapsed=0;
+    double moveFromX=0,moveFromY=0,moveFromZ=0,moveTargetX=0,moveTargetY=0,moveTargetZ=0,moveDuration=0,moveElapsed=0;
     int moveTempo=0;
     double scaleFromX=1,scaleFromY=1,scaleTargetX=1,scaleTargetY=1,scaleDuration=0,scaleElapsed=0;
     int scaleTempo=0;
@@ -47,6 +47,10 @@ struct Sprite {
     bool delayRendering = false;
     std::string copyTarget;
     std::string surface;
+    std::string linkParent;
+    std::string camera;
+    double cameraDepth = 0, cameraFov = 0;
+    bool hasCamera = false;
     struct BezPoint { double x, y; };
     std::vector<BezPoint> bezier;
     double bezDuration = 0, bezElapsed = 0;
@@ -79,6 +83,7 @@ double tempoProgress(int tempo, double p) {
     return 1 - (1 - p) * (1 - p);
 }
 int tempo(HSQUIRRELVM vm, int n) {
+    if (sq_gettype(vm, n) == OT_NULL) return 0;
     auto value = number(vm, n);
     if (value != std::floor(value) || value < 0 || value > 60) throw std::runtime_error("Invalid fade or unsupported tempo");
     return (int)value;
@@ -189,7 +194,7 @@ SQInteger blend(HSQUIRRELVM vm) {
 SQInteger timeScale(HSQUIRRELVM vm) { args(vm,1); auto v=number(vm,2); if(v<0) throw std::runtime_error("Negative sprite timescale"); sprite(vm).timeScale=v; return 0; }
 SQInteger actionCompatibleMode(HSQUIRRELVM vm) { args(vm,1); auto v=number(vm,2); if(v!=floor(v)||v<0||v>1) throw std::runtime_error("Invalid sprite action compatibility mode"); sprite(vm).actionCompatibleMode=v; return 0; }
 SQInteger fade(HSQUIRRELVM vm) {
-    args(vm,3);auto value=number(vm,2),duration=number(vm,3);auto curve=tempo(vm,4);    if(value<0||value>1||duration<0||duration>86400000)throw std::runtime_error("Invalid fade or unsupported tempo");
+    args(vm,3);auto value=number(vm,2),duration=number(vm,3);auto curve=tempo(vm,4);    if(value<0||value>10||duration<0||duration>86400000)throw std::runtime_error("Invalid fade or unsupported tempo");
     auto &s=sprite(vm);s.fadeFrom=s.alpha;s.fadeTarget=value;s.fadeDuration=duration;s.fadeElapsed=0;s.fadeTempo=curve;
     if(duration==0)s.alpha=value;return 0;
 }
@@ -218,6 +223,12 @@ SQInteger move(HSQUIRRELVM vm) {
     if(duration<0||duration>86400000)throw std::runtime_error("Invalid move or unsupported tempo");
     auto &s=sprite(vm);s.moveFromX=s.x;s.moveFromY=s.y;s.moveTargetX=x;s.moveTargetY=y;s.moveDuration=duration;s.moveElapsed=0;s.moveTempo=curve;
     if(duration==0){s.x=x;s.y=y;}return 0;
+}
+SQInteger move3D(HSQUIRRELVM vm) {
+    args(vm,5);auto x=number(vm,2),y=number(vm,3),z=number(vm,4),duration=number(vm,5);auto curve=tempo(vm,6);
+    if(duration<0||duration>86400000)throw std::runtime_error("Invalid move3D or unsupported tempo");
+    auto &s=sprite(vm);s.moveFromX=s.x;s.moveFromY=s.y;s.moveFromZ=s.z;s.moveTargetX=x;s.moveTargetY=y;s.moveTargetZ=z;s.moveDuration=duration;s.moveElapsed=0;s.moveTempo=curve;
+    if(duration==0){s.x=x;s.y=y;s.z=z;}return 0;
 }
 SQInteger scale(HSQUIRRELVM vm) {
     args(vm,4);auto x=number(vm,2),y=number(vm,3),duration=number(vm,4);auto curve=tempo(vm,5);
@@ -478,11 +489,43 @@ SQInteger setFiltering(HSQUIRRELVM vm) {
     if (value != 0 && value != 1) throw std::runtime_error("Invalid texture filtering flag");
     sprite(vm).filtering = (value == 1); return 0;
 }
-// ponytail: pivot stored only; scale/rotate about pivot needs engine-capture verification.
+// ponytail: single-level follow (child local + parent local); chains use the parent's local transform until ordered resolution exists.
+void effectiveTransform(HSQUIRRELVM vm, Sprite &s, double &x, double &y, double &sx, double &sy) {
+    x = s.x; y = s.y; sx = s.scaleX; sy = s.scaleY;
+    if (s.linkParent.empty()) return;
+    for (auto pointer : tn_sprites(vm)) {
+        auto &parent = *static_cast<Sprite *>(pointer);
+        if (&parent != &s && parent.name == s.linkParent) {
+            x = parent.x + x; y = parent.y + y; sx = parent.scaleX * sx; sy = parent.scaleY * sy;
+            return;
+        }
+    }
+}
 SQInteger setPivot(HSQUIRRELVM vm) { args(vm,2); auto &s=sprite(vm); s.pivotX=number(vm,2); s.pivotY=number(vm,3); return 0; }
+SQInteger setCamera(HSQUIRRELVM vm) {
+    args(vm,3);
+    auto &s=sprite(vm);
+    if (sq_gettype(vm,2)==OT_NULL) {
+        auto depth=number(vm,3), fov=number(vm,4);
+        s.hasCamera=false; s.camera.clear(); s.cameraDepth=depth; s.cameraFov=fov;
+        // ponytail: 2D host has no 3D projection; the association is stored and rendering stays 2D.
+        return 0;
+    }
+    const char *name=nullptr;
+    if (SQ_FAILED(sq_getstring(vm,2,&name)) || !*name || sq_getsize(vm,2)>256 || strlen(name)!=(size_t)sq_getsize(vm,2)) throw std::runtime_error("Invalid camera name");
+    auto depth=number(vm,3), fov=number(vm,4);
+    s.camera=name; s.cameraDepth=depth; s.cameraFov=fov; s.hasCamera=true;
+    return 0;
+}
+SQInteger linkSprite(HSQUIRRELVM vm) {
+    args(vm,1); const char *name = nullptr;
+    if (SQ_FAILED(sq_getstring(vm,2,&name)) || !*name || sq_getsize(vm,2)>256 || strlen(name)!=(size_t)sq_getsize(vm,2)) throw std::runtime_error("Invalid link name");
+    sprite(vm).linkParent = name; return 0;
+}
 bool hovered(HSQUIRRELVM vm, Sprite &s) {
     if (s.erased) return false;
-    double x0 = s.x, x1 = s.x + s.width * s.scaleX, y0 = s.y, y1 = s.y + s.height * s.scaleY;
+    double sx, sy, ex, ey; effectiveTransform(vm, s, ex, ey, sx, sy);
+    double x0 = ex, x1 = ex + s.width * sx, y0 = ey, y1 = ey + s.height * sy;
     if (x1 < x0) std::swap(x0, x1); if (y1 < y0) std::swap(y0, y1);
     if (x1 <= x0 || y1 <= y0) return false;
     auto mx = tn_mouse_x(vm), my = tn_mouse_y(vm);
@@ -520,10 +563,39 @@ SQInteger getFade(HSQUIRRELVM vm) { args(vm,0); sq_pushfloat(vm,sprite(vm).alpha
 template<SQFUNCTION function> SQInteger checked(HSQUIRRELVM vm) { try{return function(vm);} catch(const std::exception &e){return sq_throwerror(vm,e.what());} }
 }
 struct Method {const char *name; SQFUNCTION fn;};
-    static const Method spriteMethods[]={{"constructor",checked<construct>},{"createScreen",checked<createScreen>},{"createColor",checked<createColor>},{"create",checked<create>},{"setColor",checked<setColor>},{"getColor",checked<getColor>},{"setBlendMode",checked<blend>},{"setPriority",checked<priority>},{"getPriority",checked<getPriority>},{"setTimeScale",checked<timeScale>},{"setActionCompatibleMode",checked<actionCompatibleMode>},{"isMoving",checked<isMoving>},{"isScaling",checked<isScaling>},{"isRotating",checked<inactive>},{"isTransitioning",checked<inactive>},{"isShaking",checked<inactive>},{"isFading",checked<isFading>},{"getFadeTimer",checked<fadeTimer>},{"setFadeTimer",checked<setFadeTimer>},{"fade",checked<fade>},{"getFade",checked<getFade>},{"getSize",checked<getVector<2>>},{"getMove",checked<getVector<0>>},{"getScale",checked<getVector<1>>},{"move",checked<move>},{"scale",checked<scale>},{"setErase",checked<erase>},{"getErase",checked<getErase>},{"transition",checked<transition>},{"isDeletedTexture",checked<isDeleted>},{"stop",checked<stop>},{"isPlaying",checked<isPlaying>},{"isOver",checked<isOver>},{"isDown",checked<isDown>},{"isUp",checked<isUp>},{"setTextureFiltering",checked<setFiltering>},{"setPivot",checked<setPivot>},{"setSurface",checked<setSurface>},{"setBezier",checked<setBezier>},{"beginBezier",checked<beginBezier>},{"resetBezier",checked<resetBezier>},{"getBezierTimer",checked<getBezierTimer>},{"setBezierTimer",checked<setBezierTimer>},{"createMovie",checked<createMovie>},{"play",checked<moviePlay>},{"pause",checked<movieHalt>},{"stop",checked<movieHalt>},{"setLoop",checked<movieLoop>},{"setVolume",checked<movieVolume>},{"setMask",checked<setMask>},{"setColorBalance",checked<effectDrop>},{"setColorHue",checked<effectDrop>},{"setColorSaturation",checked<effectDrop>},{"setColorBrightness",checked<effectDrop>},{"setColorGlow",checked<effectDrop>},{"setNegaposiPower",checked<effectDrop>},{"setMonochromePower",checked<effectDrop>},{"setSepiaPower",checked<effectDrop>},{"setShadingPower",checked<effectDrop>},{"setShadingParameter",checked<effectDrop>},{"setBlur",checked<effectDrop>},{"setRadialBlur",checked<effectDrop>},{"setDirectionalBlur",checked<effectDrop>},{"setColorLevel",checked<effectDrop>},{"setRipple",checked<effectDrop>},{"setRaster",checked<effectDrop>},{"setLens",checked<effectDrop>},{"setDither",checked<effectDrop>},{"setDisplacementMap",checked<effectDrop>},{"getColorHue",checked<effectInt>},{"getColorSaturation",checked<effectInt>},{"getColorBrightness",checked<effectInt>},{"getColorGlow",checked<effectInt>},{"getNegaposiPower",checked<effectInt>},{"getMonochromePower",checked<effectInt>},{"getMonochromeCb",checked<effectInt>},{"getMonochromeCr",checked<effectInt>},{"getSepiaPower",checked<effectInt>},{"getShadingPower",checked<effectInt>},{"getShadingLevel",checked<effectInt>},{"getShadingDensity",checked<effectInt>},{"getRadialBlurPower",checked<effectInt>},{"getDirectionalBlurPower",checked<effectInt>},{"getColorLevelMin",checked<effectInt>},{"getColorLevelMax",checked<effectInt>},{"getColorLevelPower",checked<effectInt>},{"getRipplePower",checked<effectInt>},{"getRippleFrequency",checked<effectInt>},{"getRippleSpeed",checked<effectInt>},{"getRipplePhase",checked<effectInt>},{"getRasterRotate",checked<effectInt>},{"getRasterPower",checked<effectInt>},{"getRasterFrequency",checked<effectInt>},{"getRasterSpeed",checked<effectInt>},{"getRasterPhase",checked<effectInt>},{"getLensPower",checked<effectInt>},{"getLensRadius",checked<effectInt>},{"getColorBalance",checked<effectColor>},{"getRadialBlurCenter",checked<effectVec2>},{"getDirectionalBlurDirection",checked<effectVec2>},{"getRippleCenter",checked<effectVec2>},{"getLensCenter",checked<effectVec2>},{"getColorBalanceTimer",checked<effectInt>},{"setColorBalanceTimer",checked<effectTimerSet>},{"getColorHueTimer",checked<effectInt>},{"setColorHueTimer",checked<effectTimerSet>},{"getColorSaturationTimer",checked<effectInt>},{"setColorSaturationTimer",checked<effectTimerSet>},{"getColorBrightnessTimer",checked<effectInt>},{"setColorBrightnessTimer",checked<effectTimerSet>},{"getColorGlowTimer",checked<effectInt>},{"setColorGlowTimer",checked<effectTimerSet>},{"getNegaposiPowerTimer",checked<effectInt>},{"setNegaposiPowerTimer",checked<effectTimerSet>},{"getMonochromePowerTimer",checked<effectInt>},{"setMonochromePowerTimer",checked<effectTimerSet>},{"getSepiaPowerTimer",checked<effectInt>},{"setSepiaPowerTimer",checked<effectTimerSet>},{"getShadingPowerTimer",checked<effectInt>},{"setShadingPowerTimer",checked<effectTimerSet>},{"getRadialBlurTimer",checked<effectInt>},{"setRadialBlurTimer",checked<effectTimerSet>},{"getDirectionalBlurTimer",checked<effectInt>},{"setDirectionalBlurTimer",checked<effectTimerSet>},{"getColorLevelTimer",checked<effectInt>},{"setColorLevelTimer",checked<effectTimerSet>},{"getRippleTimer",checked<effectInt>},{"setRippleTimer",checked<effectTimerSet>},{"getRasterTimer",checked<effectInt>},{"setRasterTimer",checked<effectTimerSet>},{"getLensTimer",checked<effectInt>},{"setLensTimer",checked<effectTimerSet>},{"setRipplePhase",checked<effectDrop>},{"setRasterPhase",checked<effectDrop>},{"shake",checked<shakeDrop>},{"randomShake",checked<shakeDrop>},{"saveImage",checked<saveImage>}};
+    static const Method spriteMethods[]={{"constructor",checked<construct>},{"createScreen",checked<createScreen>},{"createColor",checked<createColor>},{"create",checked<create>},{"setColor",checked<setColor>},{"getColor",checked<getColor>},{"setBlendMode",checked<blend>},{"setPriority",checked<priority>},{"getPriority",checked<getPriority>},{"setTimeScale",checked<timeScale>},{"setActionCompatibleMode",checked<actionCompatibleMode>},{"isMoving",checked<isMoving>},{"isScaling",checked<isScaling>},{"isRotating",checked<inactive>},{"isTransitioning",checked<inactive>},{"isShaking",checked<inactive>},{"isFading",checked<isFading>},{"getFadeTimer",checked<fadeTimer>},{"setFadeTimer",checked<setFadeTimer>},{"fade",checked<fade>},{"getFade",checked<getFade>},{"getSize",checked<getVector<2>>},{"getMove",checked<getVector<0>>},{"getScale",checked<getVector<1>>},{"move",checked<move>},{"scale",checked<scale>},{"setErase",checked<erase>},{"getErase",checked<getErase>},{"transition",checked<transition>},{"isDeletedTexture",checked<isDeleted>},{"stop",checked<stop>},{"isPlaying",checked<isPlaying>},{"isOver",checked<isOver>},{"isDown",checked<isDown>},{"isUp",checked<isUp>},{"setTextureFiltering",checked<setFiltering>},{"setPivot",checked<setPivot>},{"link",checked<linkSprite>},{"setSurface",checked<setSurface>},{"setBezier",checked<setBezier>},{"beginBezier",checked<beginBezier>},{"resetBezier",checked<resetBezier>},{"getBezierTimer",checked<getBezierTimer>},{"setBezierTimer",checked<setBezierTimer>},{"createMovie",checked<createMovie>},{"play",checked<moviePlay>},{"pause",checked<movieHalt>},{"stop",checked<movieHalt>},{"setLoop",checked<movieLoop>},{"setVolume",checked<movieVolume>},{"setMask",checked<setMask>},{"setColorBalance",checked<effectDrop>},{"setColorHue",checked<effectDrop>},{"setColorSaturation",checked<effectDrop>},{"setColorBrightness",checked<effectDrop>},{"setColorGlow",checked<effectDrop>},{"setNegaposiPower",checked<effectDrop>},{"setMonochromePower",checked<effectDrop>},{"setSepiaPower",checked<effectDrop>},{"setShadingPower",checked<effectDrop>},{"setShadingParameter",checked<effectDrop>},{"setBlur",checked<effectDrop>},{"setRadialBlur",checked<effectDrop>},{"setDirectionalBlur",checked<effectDrop>},{"setColorLevel",checked<effectDrop>},{"setRipple",checked<effectDrop>},{"setRaster",checked<effectDrop>},{"setLens",checked<effectDrop>},{"setDither",checked<effectDrop>},{"setDisplacementMap",checked<effectDrop>},{"getColorHue",checked<effectInt>},{"getColorSaturation",checked<effectInt>},{"getColorBrightness",checked<effectInt>},{"getColorGlow",checked<effectInt>},{"getNegaposiPower",checked<effectInt>},{"getMonochromePower",checked<effectInt>},{"getMonochromeCb",checked<effectInt>},{"getMonochromeCr",checked<effectInt>},{"getSepiaPower",checked<effectInt>},{"getShadingPower",checked<effectInt>},{"getShadingLevel",checked<effectInt>},{"getShadingDensity",checked<effectInt>},{"getRadialBlurPower",checked<effectInt>},{"getDirectionalBlurPower",checked<effectInt>},{"getColorLevelMin",checked<effectInt>},{"getColorLevelMax",checked<effectInt>},{"getColorLevelPower",checked<effectInt>},{"getRipplePower",checked<effectInt>},{"getRippleFrequency",checked<effectInt>},{"getRippleSpeed",checked<effectInt>},{"getRipplePhase",checked<effectInt>},{"getRasterRotate",checked<effectInt>},{"getRasterPower",checked<effectInt>},{"getRasterFrequency",checked<effectInt>},{"getRasterSpeed",checked<effectInt>},{"getRasterPhase",checked<effectInt>},{"getLensPower",checked<effectInt>},{"getLensRadius",checked<effectInt>},{"getColorBalance",checked<effectColor>},{"getRadialBlurCenter",checked<effectVec2>},{"getDirectionalBlurDirection",checked<effectVec2>},{"getRippleCenter",checked<effectVec2>},{"getLensCenter",checked<effectVec2>},{"getColorBalanceTimer",checked<effectInt>},{"setColorBalanceTimer",checked<effectTimerSet>},{"getColorHueTimer",checked<effectInt>},{"setColorHueTimer",checked<effectTimerSet>},{"getColorSaturationTimer",checked<effectInt>},{"setColorSaturationTimer",checked<effectTimerSet>},{"getColorBrightnessTimer",checked<effectInt>},{"setColorBrightnessTimer",checked<effectTimerSet>},{"getColorGlowTimer",checked<effectInt>},{"setColorGlowTimer",checked<effectTimerSet>},{"getNegaposiPowerTimer",checked<effectInt>},{"setNegaposiPowerTimer",checked<effectTimerSet>},{"getMonochromePowerTimer",checked<effectInt>},{"setMonochromePowerTimer",checked<effectTimerSet>},{"getSepiaPowerTimer",checked<effectInt>},{"setSepiaPowerTimer",checked<effectTimerSet>},{"getShadingPowerTimer",checked<effectInt>},{"setShadingPowerTimer",checked<effectTimerSet>},{"getRadialBlurTimer",checked<effectInt>},{"setRadialBlurTimer",checked<effectTimerSet>},{"getDirectionalBlurTimer",checked<effectInt>},{"setDirectionalBlurTimer",checked<effectTimerSet>},{"getColorLevelTimer",checked<effectInt>},{"setColorLevelTimer",checked<effectTimerSet>},{"getRippleTimer",checked<effectInt>},{"setRippleTimer",checked<effectTimerSet>},{"getRasterTimer",checked<effectInt>},{"setRasterTimer",checked<effectTimerSet>},{"getLensTimer",checked<effectInt>},{"setLensTimer",checked<effectTimerSet>},{"setRipplePhase",checked<effectDrop>},{"setRasterPhase",checked<effectDrop>},{"shake",checked<shakeDrop>},{"randomShake",checked<shakeDrop>},{"saveImage",checked<saveImage>},{"setCamera",checked<setCamera>},{"move3D",checked<move3D>}};
+
+static SQInteger fbZero(HSQUIRRELVM vm){sq_pushinteger(vm,0);return 1;}
+static SQInteger fbFalse(HSQUIRRELVM vm){sq_pushbool(vm,SQFalse);return 1;}
+static SQInteger fbString(HSQUIRRELVM vm){sq_pushstring(vm,"",0);return 1;}
+static SQInteger fbList(HSQUIRRELVM vm){sq_newarray(vm,0);return 1;}
+static SQInteger fbVec2(HSQUIRRELVM vm){sq_newarray(vm,0);for(int i=0;i<2;i++){sq_pushfloat(vm,0);sq_arrayappend(vm,-2);}return 1;}
+static SQInteger fbNoop(HSQUIRRELVM vm){return 0;}
+static SQInteger fbTrue(HSQUIRRELVM vm){sq_pushbool(vm,SQTrue);return 1;}
+void tn_add_state_fallbacks(HSQUIRRELVM vm) {
+    struct M{const char *name; SQFUNCTION fn;};
+    static const char *const timers[]={"Move","Scale","Rotate","Color","MoveVertex","Scroll","Spline","SplitAction","Transition","Shake","Volume","Bezier","Typing","Morph","Pan","Frequency","Timeline","TimeScale","EffectTimeScale","LightTimeScale","LayerActiveMotion"};
+    std::vector<M> list;
+    static std::vector<std::string> names;
+    names.clear();
+    for(auto t:timers){names.push_back(std::string("get")+t+"Timer");names.push_back(std::string("set")+t+"Timer");}
+    for(auto n:{"setTimeScale","getTimeScalePower","setTimeScalePower","getDurationTime","getRemainTime","setDurationTime","setRemainTime","setUVOffset","transition_file","transition_timer","setPaused"})names.push_back(n);
+    for(auto &n:names){
+        SQFUNCTION fn=n[0]=='s'||n.find("transition_")==0?fbNoop:fbZero;
+        list.push_back({n.c_str(),fn});
+    }
+    list.push_back({"serialize",fbTrue});list.push_back({"deserialize",fbTrue});list.push_back({"getTransitionFilename",fbString});list.push_back({"isPaused",fbFalse});list.push_back({"getUVOffset",fbVec2});
+    list.push_back({"getFontFileList",fbList});list.push_back({"getParticleFileList",fbList});list.push_back({"getTextureFileList",fbList});list.push_back({"getSoundGroupList",fbList});
+    for(auto &m:list){
+        sq_pushstring(vm,m.name,-1);
+        if(SQ_SUCCEEDED(sq_get(vm,-2))){sq_pop(vm,1);continue;}
+        sq_pushstring(vm,m.name,-1);sq_newclosure(vm,m.fn,0);sq_newslot(vm,-3,SQFalse);
+    }
+}
 void tn_register_sprite(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm,"SQSprite",-1); sq_newclass(vm,SQFalse); sq_settypetag(vm,-1,&spriteTag);
     for(auto m:spriteMethods){sq_pushstring(vm,m.name,-1);sq_newclosure(vm,m.fn,0);sq_newslot(vm,-3,SQFalse);}
+    tn_add_state_fallbacks(vm);
     sq_newslot(vm,-3,SQFalse);
     sq_pop(vm,1);
 }
@@ -533,6 +605,7 @@ void tn_register_mask(HSQUIRRELVM vm) {
     struct Method {const char *name; SQFUNCTION fn;};
     const Method methods[]={{"constructor",checked<maskConstruct>},{"setDiffuseOnly",checked<setDiffuseOnly>}};
     for(auto m:methods){sq_pushstring(vm,m.name,-1);sq_newclosure(vm,m.fn,0);sq_newslot(vm,-3,SQFalse);}
+    tn_add_state_fallbacks(vm);
     sq_newslot(vm,-3,SQFalse);
     sq_pop(vm,1);
 }
@@ -542,6 +615,7 @@ void tn_register_render_target(HSQUIRRELVM vm) {
     struct Method {const char *name; SQFUNCTION fn;};
     const Method methods[]={{"constructor",checked<rtConstruct>},{"create",checked<rtCreate>},{"setDelayRendering",checked<rtDelay>},{"createCustomEffect",checked<rtEffect>},{"setCustomEffectParameter",checked<rtEffectParam>},{"setCopyTarget",checked<rtCopyTarget>},{"isCaptureEnabled",checked<isPlaying>},{"isPlaying",checked<isPlaying>},{"saveImage",checked<saveImage>}};
     for(auto m:methods){sq_pushstring(vm,m.name,-1);sq_newclosure(vm,m.fn,0);sq_newslot(vm,-3,SQFalse);}
+    tn_add_state_fallbacks(vm);
     sq_newslot(vm,-3,SQFalse);
     sq_pop(vm,1);
 }
@@ -556,6 +630,7 @@ void tn_advance_sprites(HSQUIRRELVM vm, double seconds) {
             s.moveElapsed=std::min(s.moveDuration,s.moveElapsed+seconds*1000*s.timeScale);
             auto progress=tempoProgress(s.moveTempo,s.moveElapsed/s.moveDuration);
             s.x=s.moveFromX+(s.moveTargetX-s.moveFromX)*progress;s.y=s.moveFromY+(s.moveTargetY-s.moveFromY)*progress;
+            s.z=s.moveFromZ+(s.moveTargetZ-s.moveFromZ)*progress;
         }
         if(s.bezElapsed<s.bezDuration) {
             s.bezElapsed=std::min(s.bezDuration,s.bezElapsed+seconds*1000*s.timeScale);
@@ -581,7 +656,9 @@ CGImageRef tn_render_sprites(HSQUIRRELVM vm, int width, int height) {
     // CCommandAction already resolves Center/Middle to top-left coordinates.
     for(auto p:registry) {
         auto &s=*static_cast<Sprite *>(p); if(s.erased||s.width==0||s.height==0)continue;
-        CGContextSaveGState(context); CGContextSetAlpha(context,s.alpha); CGContextSetBlendMode(context,s.blend); CGContextTranslateCTM(context,s.x,s.y); CGContextScaleCTM(context,s.scaleX,s.scaleY);
+        double ex, ey, esx, esy; effectiveTransform(vm, s, ex, ey, esx, esy);
+        double alpha = s.alpha < 0 ? 0 : s.alpha > 1 ? 1 : s.alpha;
+        CGContextSaveGState(context); CGContextSetAlpha(context,alpha); CGContextSetBlendMode(context,s.blend); CGContextTranslateCTM(context,ex,ey); CGContextScaleCTM(context,esx,esy);
         auto rect=CGRectMake(0,0,s.width,s.height);
         if(s.image&&!s.mask){CGContextSetInterpolationQuality(context,s.filtering?kCGInterpolationMedium:kCGInterpolationNone);CGContextTranslateCTM(context,0,s.height);CGContextScaleCTM(context,1,-1);CGContextDrawImage(context,rect,s.image);}
         else if(!s.target&&!s.mask){auto c=s.colors[0];CGContextSetRGBFillColor(context,c[0],c[1],c[2],1);CGContextFillRect(context,rect);}

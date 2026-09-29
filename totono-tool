@@ -2,4 +2,5 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 swift build --package-path "$root" -c release --arch arm64 >&2
-exec "$root/.build/arm64-apple-macosx/release/Totono" "$@"
+bin=$(swift build --package-path "$root" -c release --arch arm64 --show-bin-path)
+exec "$bin/Totono" "$@"

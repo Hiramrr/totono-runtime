@@ -34,8 +34,10 @@ class SQScene {
     _timeScale = 1.0;
     _effectTimeScale = 1.0;
     _lightTimeScale = 1.0;
+    _timers = null;
     constructor(name) {
         if (name != "Scene") throw "SQScene expects the observed Scene name";
+        _timers = {};
     }
     function setEnable(value) {
         if (typeof value != "integer" || (value != 0 && value != 1)) throw "SQScene.setEnable expects 0 or 1";
@@ -56,6 +58,19 @@ class SQScene {
         if (value < 0) throw "Negative light time scale is unsupported";
         _lightTimeScale = value;
     }
+}
+function _sceneTimerGetter(key) {
+    return function() : (key) { return _timers.rawin(key) ? _timers[key] : 0.0; };
+}
+function _sceneTimerSetter(key) {
+    return function(value) : (key) { _timers[key] <- _totonoFiniteNumber(value); };
+}
+foreach (name in ["RotateLight", "MoveLightLookAt", "LightColor", "FogNear", "FogFar", "FogColor",
+                "RadialBlurPower", "SoftFocusBlurPower", "SoftFocusBlendPower", "ToneMappingBias",
+                "ToneMappingDarkClamp", "ToneMappingLightClamp", "DOFMiddle", "DOFFar",
+                "HDRBrightPassLowLimit", "HDRBrightPower", "HDRBloom"]) {
+    SQScene["get" + name + "Timer"] <- _sceneTimerGetter(name);
+    SQScene["set" + name + "Timer"] <- _sceneTimerSetter(name);
 }
 class Vector3D {
     x = 0.0;

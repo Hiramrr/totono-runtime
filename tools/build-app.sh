@@ -2,12 +2,21 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 swift build --package-path "$root" -c release --arch arm64
+bin=$(swift build --package-path "$root" -c release --arch arm64 --show-bin-path)
 app="$root/dist/YOU and ME and HER.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses"
-install -m 755 "$root/.build/arm64-apple-macosx/release/Totono" "$app/Contents/MacOS/Totono"
+install -m 755 "$bin/Totono" "$app/Contents/MacOS/Totono"
 cp "$root/third_party/squirrel2/COPYRIGHT" "$app/Contents/Resources/Licenses/Squirrel.txt"
 cp "$root/third_party/licenses/Zstandard.txt" "$app/Contents/Resources/Licenses/Zstandard.txt"
 cp "$root/third_party/licenses/MwareStuff.txt" "$app/Contents/Resources/Licenses/MwareStuff.txt"
+iconset=$(mktemp -d)/AppIcon.iconset
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  sips -s format png -z $size $size "$root/tools/icon/AppIcon.jpg" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -s format png -z $((size * 2)) $((size * 2)) "$root/tools/icon/AppIcon.jpg" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$iconset")"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -16,8 +25,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Totono Runtime</string>
 <key>CFBundleIdentifier</key><string>local.totono.runtime</string>
 <key>CFBundleExecutable</key><string>Totono</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>NSHighResolutionCapable</key><true/>

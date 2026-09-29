@@ -230,6 +230,10 @@ public final class ScriptSession {
     }
     public var spriteCount: Int { Int(tn_session_sprite_count(handle)) }
     public var dump: String { String(cString: tn_session_dump(handle)) }
+    public func evalProbe(_ source: String) -> String {
+        var error = [CChar](repeating: 0, count: 4096)
+        return source.withCString { tn_session_eval_probe(handle, $0, &error, error.count) == 0 ? "ok" : String(cString: error) }
+    }
     public func key(_ code: Int32, down: Bool) { tn_session_key(handle, code, down ? 1 : 0) }
     public func mouseMove(x: Double, y: Double) { tn_session_mouse(handle, x, y) }
     public func render(width: Int32, height: Int32) throws -> CGImage {
@@ -238,6 +242,7 @@ public final class ScriptSession {
         return image
     }
     public var windowTitle: String { String(cString: tn_session_window_title(handle)) }
+    public var saveError: String { String(cString: tn_session_save_error(handle)) }
     public func step(elapsed: TimeInterval = 1.0 / 60.0) throws -> State {
         guard elapsed.isFinite, elapsed >= 0, elapsed <= 60 else { throw PortError("Frame interval must be in 0...60 seconds") }
         tn_session_frame_time(handle, elapsed)

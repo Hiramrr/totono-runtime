@@ -26,6 +26,10 @@ int tn_screen_height(HSQUIRRELVM vm);
 SQInteger tn_button_state(HSQUIRRELVM vm);
 SQRESULT tn_register_scene(HSQUIRRELVM vm);
 void tn_register_file(HSQUIRRELVM vm);
+void tn_cancel_pending_save(HSQUIRRELVM vm);
+std::string tn_graph_probe(HSQUIRRELVM vm);
+int tn_graph_save_file(HSQUIRRELVM vm);
+int tn_graph_load_file(HSQUIRRELVM vm);
 void tn_register_sound(HSQUIRRELVM vm);
 void tn_register_sprite(HSQUIRRELVM vm);
 void tn_register_render_target(HSQUIRRELVM vm);
@@ -42,8 +46,13 @@ CGImageRef tn_render_texts(HSQUIRRELVM vm, CGImageRef background, int width, int
 void tn_update_sound_group(HSQUIRRELVM vm, const char *group, double volume);
 void tn_update_sound_type(HSQUIRRELVM vm, int type, double volume);
 struct VolumeFade { double value; double from; double target; double duration; double elapsed; int tempo; };
-struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump;
-    std::array<std::chrono::steady_clock::time_point, 256> keyDownAt; };
+struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump; std::string saveError;
+    // Mware snapshot reference registry: creation-order sequence assigned by
+    // CalcInstanceCreateOrder in game code, consumed by the snapshot walker
+    // to emit stable per-instance order words (the trailing u32 of each INRE
+    // section) and to resolve them on load.
+    std::vector<SQInteger> referenceOrder;
+    std::array<std::chrono::steady_clock::time_point, 256> keyDownAt; int modalDepth; };
 template<typename Map, typename Update>
 static void advanceVolumeFades(Map &fades, double ms, Update update) {
     for (auto it = fades.begin(); it != fades.end();) {
@@ -272,6 +281,21 @@ static SQInteger getPlatformName(HSQUIRRELVM vm) {
     // ponytail: the scripts only branch on "Windows" (keyboard focus); report the actual host.
     sq_pushstring(vm, "macOS", -1); return 1;
 }
+int tn_show_message_box(const char *title, const char *body, unsigned type);
+static SQInteger showMessageBox(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    const SQChar *title = nullptr, *body = nullptr; SQInteger type;
+    if (sq_gettop(vm) != 4 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer ||
+        SQ_FAILED(sq_getstring(vm, 2, &title)) || strlen(title) != (size_t)sq_getsize(vm, 2) || sq_getsize(vm, 2) > 4096 ||
+        SQ_FAILED(sq_getstring(vm, 3, &body)) || strlen(body) != (size_t)sq_getsize(vm, 3) || sq_getsize(vm, 3) > 4096 ||
+        sq_gettype(vm, 4) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 4, &type)) || type < 0 || type > SQInteger(0xFFFFFFFF))
+        return sq_throwerror(vm, "SQApp.showMessageBox expects title, body and a 32-bit type");
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    ++context.modalDepth;
+    int result = tn_show_message_box(title, body, (unsigned)type);
+    --context.modalDepth;
+    sq_pushinteger(vm, result); return 1;
+}
 static SQInteger setCursor(HSQUIRRELVM vm) {
     SQUserPointer pointer = nullptr;
     SQInteger cursor;
@@ -307,6 +331,7 @@ static SQInteger setCloseCallback(HSQUIRRELVM vm) {
     if(sq_gettop(vm)!=2 || (sq_gettype(vm,2)!=OT_CLOSURE && sq_gettype(vm,2)!=OT_NATIVECLOSURE)) return sq_throwerror(vm,"Close callback must be a function");
     sq_pushroottable(vm); sq_pushstring(vm,"_tnCloseCallback",-1); sq_push(vm,2); sq_newslot(vm,-3,SQFalse); sq_pop(vm,1); return 0;
 }
+void tn_add_state_fallbacks(HSQUIRRELVM vm);
 static void registerApp(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQApp", -1); sq_newclass(vm, SQFalse);
     sq_settypetag(vm, -1, &appTag);
@@ -322,6 +347,7 @@ static void registerApp(HSQUIRRELVM vm) {
     sq_pushstring(vm, "getProductName", -1); sq_newclosure(vm, getProductName, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "getPlatformName", -1); sq_newclosure(vm, getPlatformName, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "setCursor", -1); sq_newclosure(vm, setCursor, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "showMessageBox", -1); sq_newclosure(vm, showMessageBox, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "setCloseCallback", -1); sq_newclosure(vm, setCloseCallback, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "getGamepadButtonState", -1); sq_newclosure(vm, tn_gamepad_state, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "isButtonDown", -1); sq_newclosure(vm, tn_button_state, 0); sq_newslot(vm, -3, SQFalse);
@@ -380,6 +406,11 @@ int tn_aes(const uint8_t *data, size_t size, const uint8_t *key, const uint8_t *
 int tn_zstd(const uint8_t *data, size_t size, uint8_t *out, size_t out_size) {
     size_t n = ZSTD_decompress(out, out_size, data, size);
     return ZSTD_isError(n) || n != out_size ? -1 : 0;
+}
+size_t tn_zstd_compress_bound(size_t size) { return ZSTD_compressBound(size); }
+size_t tn_zstd_compress(const uint8_t *data, size_t size, uint8_t *out, size_t out_size) {
+    size_t n = ZSTD_compress(out, out_size, data, size, ZSTD_CLEVEL_DEFAULT);
+    return ZSTD_isError(n) ? 0 : n;
 }
 void tn_sha256(const uint8_t *data, size_t size, uint8_t *out) { CC_SHA256(data, (CC_LONG)size, out); }
 static int mouseKey(int button) { return button == 1 ? 251 : button == 2 ? 252 : 253; }
@@ -531,6 +562,17 @@ static SQInteger getSavePathRoot(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 1 || root.empty()) return sq_throwerror(vm, "Save root is not configured or arguments were supplied");
     sq_pushstring(vm, root.c_str(), root.size()); return 1;
 }
+// Squirrel's base print: the game's load error handler calls print(error) and would otherwise fail on the missing global.
+static SQInteger printValue(HSQUIRRELVM vm) {
+    if (sq_gettop(vm) < 2) return 0;
+    sq_tostring(vm, 2);
+    const SQChar *text = nullptr;
+    if (SQ_SUCCEEDED(sq_getstring(vm, -1, &text))) {
+        fputs(text, stderr); fputc('\n', stderr);
+    }
+    sq_pop(vm, 1);
+    return 0;
+}
 static SQInteger screenWidth(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->width); return 1; }
 static SQInteger screenHeight(HSQUIRRELVM vm) { sq_pushinteger(vm, static_cast<Context *>(sq_getforeignptr(vm))->height); return 1; }
 static SQInteger randomInteger(HSQUIRRELVM vm) {
@@ -647,20 +689,76 @@ static SQInteger formatString(HSQUIRRELVM vm) {
 }
 static SQInteger createReferenceTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 3) return sq_throwerror(vm, "CreateReferenceTable expects the instance creation order");
-    // ponytail: the Mware snapshot tracks object identity across save/load; without it the registry is a no-op and SerializeRootTable reports the gap where the save script already traps it.
+    // The game passes a factory closure plus the save-order array.
+    // That array also carries plain tables/arrays (Backlog/Tips/Data...),
+    // while CalcInstanceCreateOrder (SaveNutFunction.nut:219) tests
+    // `instanceof` CCommand/CNutBase, which is strict in Squirrel 2.2.5 and
+    // throws for non-instances. The function falls through to 100000 for
+    // anything else (SaveNutFunction.nut:233), so record that default
+    // without invoking the factory; real instances still go through it.
+    if (sq_gettype(vm, 2) != OT_CLOSURE && sq_gettype(vm, 2) != OT_NATIVECLOSURE)
+        return sq_throwerror(vm, "Reference factory must be a function");
+    if (sq_gettype(vm, 3) != OT_ARRAY) return sq_throwerror(vm, "Reference order must be an array");
+    SQInteger n = sq_getsize(vm, 3);
+    if (n < 0 || n > 1000000) return sq_throwerror(vm, "Invalid reference order size");
+    try {
+        auto &order = static_cast<Context *>(sq_getforeignptr(vm))->referenceOrder;
+        order.clear();
+        order.reserve((size_t)n);
+        for (SQInteger i = 0; i < n; ++i) {
+            SQInteger base = sq_gettop(vm);
+            sq_pushinteger(vm, i);
+            if (SQ_FAILED(sq_get(vm, 3))) return sq_throwerror(vm, "Reference order must be a dense array");
+            if (sq_gettype(vm, -1) != OT_INSTANCE) {
+                order.push_back(100000);
+                sq_settop(vm, base);
+                continue;
+            }
+            // Stack: [..., instance]. Call factory(root, instance).
+            sq_push(vm, 2);
+            sq_pushroottable(vm);
+            sq_push(vm, 4);
+            if (SQ_FAILED(sq_call(vm, 2, SQTrue, SQTrue))) return SQ_ERROR;
+            // Stack: [..., instance, result].
+            SQInteger v = 0;
+            if (sq_gettype(vm, -1) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, -1, &v))) {
+                sq_settop(vm, base);
+                return sq_throwerror(vm, "Reference order entries must be integers");
+            }
+            order.push_back(v);
+            sq_settop(vm, base);
+        }
+    } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
     sq_pushinteger(vm, 0); return 1;
 }
 static SQInteger clearReferenceTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 1) return sq_throwerror(vm, "ClearReferenceTable expects no arguments");
+    static_cast<Context *>(sq_getforeignptr(vm))->referenceOrder.clear();
     sq_pushinteger(vm, 0); return 1;
 }
 static SQInteger serializeRootTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 4) return sq_throwerror(vm, "SerializeRootTable expects a file, a recreate callback and a reset callback");
-    return sq_throwerror(vm, "VM snapshot save is not implemented; quicksave frames cannot be written yet");
+    try {
+        tn_graph_save_file(vm);
+        sq_pushinteger(vm, 0); return 1;
+    } catch (const std::exception &error) {
+        tn_cancel_pending_save(vm);
+        static_cast<Context *>(sq_getforeignptr(vm))->saveError = error.what();
+        return sq_throwerror(vm, error.what());
+    }
+}
+void tn_record_save_failure(void *owner, const char *reason) {
+    if (owner) static_cast<Context *>(owner)->saveError = reason;
 }
 static SQInteger deserializeRootTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 5) return sq_throwerror(vm, "DeserializeRootTable expects a file, recreate, reset and error callbacks");
-    return sq_throwerror(vm, "VM snapshot load is not implemented; saved frames cannot be restored yet");
+    try {
+        tn_graph_load_file(vm);
+        sq_pushinteger(vm, 0); return 1; // LoadVMState only resumes the game on 0, like SerializeRootTable's success value
+    } catch (const std::exception &error) {
+        if (auto *out = fopen((static_cast<Context *>(sq_getforeignptr(vm))->saveRoot + "/../load-error.txt").c_str(), "w")) { fputs(error.what(), out); fputs("\n--- script trace ---\n", out); fputs(static_cast<Context *>(sq_getforeignptr(vm))->message.c_str(), out); fclose(out); }
+        return sq_throwerror(vm, error.what());
+    }
 }
 static char cameraTag;
 struct CameraState { double pos[3] = {0, 0, 0}, look[3] = {0, 0, 0}, up[3] = {0, 1, 0}, rot[3] = {0, 0, 0}, fov = 60, aspect = 0; bool fixedLook = false; };
@@ -896,6 +994,7 @@ TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int heig
         sq_pushstring(vm, "GetScreenHeight", -1); sq_newclosure(vm, screenHeight, 0); sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
     }
     sq_pushroottable(vm); sq_pushstring(vm, "RandomI", -1); sq_newclosure(vm, randomInteger, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "print", -1); sq_newclosure(vm, printValue, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "format", -1); sq_newclosure(vm, formatString, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "time", -1); sq_newclosure(vm, systemTime, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "date", -1); sq_newclosure(vm, systemDate, 0); sq_newslot(vm, -3, SQFalse);
@@ -980,6 +1079,7 @@ CGImageRef tn_session_render(TNSession *session, int width, int height, char *er
     catch (const std::exception &e) { if(capacity) {strncpy(error,e.what(),capacity-1);error[capacity-1]=0;} return nullptr; }
 }
 const char *tn_session_window_title(TNSession *session) { return session->context.windowTitle.c_str(); }
+const char *tn_session_save_error(TNSession *session) { return session->context.saveError.c_str(); }
 const char *tn_session_dump(TNSession *session) {
     auto &dump = session->context.dump;
     dump.clear();
@@ -1005,6 +1105,8 @@ void tn_session_set_save_root(TNSession *session, const char *path) {
 int tn_session_step(TNSession *session, char *error, size_t capacity) {
     if (session->failed) { sessionError(session, error, capacity); return 1; }
     if (session->finished) return 0;
+    // A modal message box nests the runloop on the timer thread; steps re-entered meanwhile stay suspended.
+    if (session->context.modalDepth > 0) return 2;
     HSQUIRRELVM vm = session->vm;
     session->context.message.clear();
     tn_advance_sprites(vm,session->context.frameSpeed/60);
@@ -1021,6 +1123,19 @@ int tn_session_step(TNSession *session, char *error, size_t capacity) {
     if (sq_getvmstate(vm) == SQ_VMSTATE_SUSPENDED) return 2;
     session->finished = true;
     return 0;
+}
+int tn_session_eval_probe(TNSession *session, const char *source, char *error, size_t capacity) {
+    auto vm = session->vm; auto top = sq_gettop(vm);
+    auto thread = sq_newthread(vm, 128);
+    auto result = sq_compilebuffer(thread, source, strlen(source), "snapshot-probe", SQTrue);
+    if (SQ_SUCCEEDED(result)) { sq_pushroottable(thread); result = sq_call(thread, 1, SQFalse, SQTrue); }
+    if (SQ_FAILED(result)) {
+        sq_getlasterror(thread); const SQChar *detail = nullptr;
+        if (SQ_SUCCEEDED(sq_getstring(thread, -1, &detail)) && capacity) { strncpy(error, detail, capacity - 1); error[capacity - 1] = 0; }
+        sq_pop(thread, 1);
+    }
+    sq_settop(vm, top);
+    return SQ_SUCCEEDED(result) ? 0 : 1;
 }
 int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *user, char *error, size_t capacity) {
     TNSession *session = tn_session_open(data, size, width, height, loader, user, error, capacity);

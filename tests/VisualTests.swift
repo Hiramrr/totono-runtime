@@ -172,8 +172,14 @@ final class VisualTests: XCTestCase {
         XCTAssertEqual(try s.step(elapsed: 0), .suspended)
         let ruby = try bytes(s.render(width: 128, height: 96))
         XCTAssertNotEqual(ruby, plain)
-        XCTAssertTrue(stride(from: 0, to: ruby.count, by: 4).contains { Int(ruby[$0]) > Int(ruby[$0+1]) + 20 && Int(ruby[$0]) > Int(ruby[$0+2]) + 20 })
-        XCTAssertTrue(stride(from: 0, to: ruby.count, by: 4).contains { Int(ruby[$0+2]) > Int(ruby[$0]) + 20 })
+        // Explicit types keep the type checker fast on slower CI machines.
+        func channel(_ i: Int) -> Int { Int(ruby[i]) }
+        let pixels: StrideTo<Int> = stride(from: 0, to: ruby.count, by: 4)
+        XCTAssertTrue(pixels.contains { (i: Int) -> Bool in
+            let r: Int = channel(i), g: Int = channel(i + 1), b: Int = channel(i + 2)
+            return r > g + 20 && r > b + 20
+        })
+        XCTAssertTrue(pixels.contains { (i: Int) -> Bool in channel(i + 2) > channel(i) + 20 })
         XCTAssertEqual(try s.step(elapsed: 0), .suspended)
         XCTAssertEqual(try s.step(elapsed: 1), .suspended)
         XCTAssertTrue(try bytes(s.render(width: 128, height: 96)).allSatisfy { $0 == 0 })

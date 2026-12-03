@@ -1,6 +1,6 @@
 # Totono Runtime: YOU and ME and HER nativo en Mac y iPad
 
-[![CI](https://github.com/Hiramrr/totono-runtime-macos/actions/workflows/ci.yml/badge.svg)](https://github.com/Hiramrr/totono-runtime-macos/actions/workflows/ci.yml)
+[![CI](https://github.com/Hiramrr/totono-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/Hiramrr/totono-runtime/actions/workflows/ci.yml)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
 ![macOS 26 · Apple Silicon](https://img.shields.io/badge/macOS_26-Apple_Silicon-black?logo=apple)
 ![iPadOS 18+](https://img.shields.io/badge/iPadOS-18%2B-black?logo=apple)
@@ -21,8 +21,8 @@ El port ejecuta la historia con imagen, texto, audio, videos, menús, configurac
 Con Xcode o las Command Line Tools instaladas y los archivos del juego en alguna carpeta de tu Mac:
 
 ```bash
-git clone https://github.com/Hiramrr/totono-runtime-macos.git
-cd totono-runtime-macos
+git clone https://github.com/Hiramrr/totono-runtime.git
+cd totono-runtime
 ./tools/build-app.sh
 open "dist/YOU and ME and HER.app"
 ```
@@ -90,8 +90,8 @@ You and Me and Her/
 Clona el repositorio en cualquier carpeta (no hace falta que sea la del juego) y compila la app:
 
 ```bash
-git clone https://github.com/Hiramrr/totono-runtime-macos.git
-cd totono-runtime-macos
+git clone https://github.com/Hiramrr/totono-runtime.git
+cd totono-runtime
 ./tools/build-app.sh
 ```
 
@@ -121,7 +121,7 @@ Si el repositorio vive dentro de la carpeta del juego, la app de `dist/` la encu
 ```bash
 cd "/ruta/a/You and Me and Her"
 git init
-git remote add origin https://github.com/Hiramrr/totono-runtime-macos.git
+git remote add origin https://github.com/Hiramrr/totono-runtime.git
 git fetch origin
 git checkout -t origin/master
 ./tools/build-app.sh

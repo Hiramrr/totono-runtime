@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Vulnerabilidad de seguridad
+    url: https://github.com/Hiramrr/totono-runtime-macos/security/advisories/new
+    about: Informa en privado, no en un issue público.

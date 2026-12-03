@@ -1,0 +1,27 @@
+# Compila y ejecuta los tests sintéticos. No usa archivos del juego: los tests que los necesitan se omiten solos.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versiones
+        run: |
+          sw_vers
+          swift --version
+      - name: Compilar
+        run: swift build
+      - name: Tests
+        env:
+          TOTONO_SILENT: "1"
+        run: swift test

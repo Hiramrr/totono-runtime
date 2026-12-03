@@ -203,7 +203,8 @@ public final class ScriptSession {
     public enum State { case suspended, finished }
     private let handle: OpaquePointer
     private let loader: ScriptLoader?
-    public init(script: NutScript, files: GameFiles? = nil, saveRoot: URL? = nil) throws {
+    private let saveFolder: URL
+    public init(script: NutScript, files: GameFiles? = nil, saveRoot: URL? = nil, movieRoot: URL? = MovieCache.defaultRoot) throws {
         let root = saveRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Totono/Save", isDirectory: true)
         guard root.isFileURL, !root.path.contains("\0") else { throw PortError("Save root must be a local file URL without NUL") }
         let loader = files.map { ScriptLoader(files: $0) }
@@ -219,7 +220,9 @@ public final class ScriptSession {
         handle = vm
         tn_session_set_resource_loader(vm, loader == nil ? nil : loadResource)
         for (face, path) in fonts { face.withCString { name in path.withCString { tn_session_add_font(vm, name, $0) } } }
-        root.standardizedFileURL.resolvingSymlinksInPath().path.withCString { tn_session_set_save_root(vm, $0) }
+        saveFolder = root.standardizedFileURL.resolvingSymlinksInPath()
+        saveFolder.path.withCString { tn_session_set_save_root(vm, $0) }
+        if let movieRoot, movieRoot.isFileURL { movieRoot.standardizedFileURL.path.withCString { tn_session_set_movie_root(vm, $0) } }
     }
     deinit { tn_session_close(handle); withExtendedLifetime(loader) {} }
     public func requestClose() throws -> Bool {
@@ -236,6 +239,7 @@ public final class ScriptSession {
     }
     public func key(_ code: Int32, down: Bool) { tn_session_key(handle, code, down ? 1 : 0) }
     public func mouseMove(x: Double, y: Double) { tn_session_mouse(handle, x, y) }
+    public func wheel(_ notches: Int32) { tn_session_wheel(handle, notches) }
     public func render(width: Int32, height: Int32) throws -> CGImage {
         var error = [CChar](repeating: 0, count: 4096)
         guard let image = tn_session_render(handle, width, height, &error, error.count) else { throw PortError(String(cString: error)) }
@@ -243,6 +247,41 @@ public final class ScriptSession {
     }
     public var windowTitle: String { String(cString: tn_session_window_title(handle)) }
     public var saveError: String { String(cString: tn_session_save_error(handle)) }
+    /// Window settings chosen in the game's configuration screen. `width` and `height` are 0 until a size is chosen.
+    public struct DisplayConfig: Equatable {
+        public var fullScreen: Bool, fixedAspect: Bool, width: Int32, height: Int32
+        public init(fullScreen: Bool = false, fixedAspect: Bool = true, width: Int32 = 0, height: Int32 = 0) {
+            self.fullScreen = fullScreen; self.fixedAspect = fixedAspect; self.width = width; self.height = height
+        }
+    }
+    /// The settings and a revision that changes each time the script applies them.
+    public var displayConfig: (config: DisplayConfig, revision: UInt32) {
+        var full: Int32 = 0, fixed: Int32 = 0, width: Int32 = 0, height: Int32 = 0
+        let revision = tn_session_display_config(handle, &full, &fixed, &width, &height)
+        return (DisplayConfig(fullScreen: full != 0, fixedAspect: fixed != 0, width: width, height: height), revision)
+    }
+    /// Tells the script the host's current settings without counting as a script-side apply.
+    public func setDisplayConfig(_ config: DisplayConfig) {
+        tn_session_set_display_config(handle, config.fullScreen ? 1 : 0, config.fixedAspect ? 1 : 0, config.width, config.height)
+    }
+    /// True once the script asked the application to quit; `step` then reports `.finished`.
+    public var exitRequested: Bool { tn_session_exit_requested(handle) != 0 }
+    /// True once the script asked for a restart; `step` then reports `.finished` and the host opens a new session.
+    public var rebootRequested: Bool { tn_session_reboot_requested(handle) != 0 }
+    /// Game coordinates the script moved the pointer to since the previous call.
+    public func takeCursorWarp() -> (x: Double, y: Double)? {
+        var x = 0.0, y = 0.0
+        return tn_session_take_cursor_warp(handle, &x, &y) != 0 ? (x, y) : nil
+    }
+    /// The web link the script asked to open since the previous call.
+    public func takeOpenURL() -> URL? {
+        let text = String(cString: tn_session_take_open_url(handle))
+        guard !text.isEmpty else { return nil }
+        // The only local target is the save folder itself (F1 shows it).
+        if text.hasPrefix("file://") { let url = URL(fileURLWithPath: String(text.dropFirst(7)), isDirectory: true); return url.path == saveFolder.path ? url : nil }
+        guard let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        return url
+    }
     public func step(elapsed: TimeInterval = 1.0 / 60.0) throws -> State {
         guard elapsed.isFinite, elapsed >= 0, elapsed <= 60 else { throw PortError("Frame interval must be in 0...60 seconds") }
         tn_session_frame_time(handle, elapsed)
@@ -268,9 +307,9 @@ private let loadScript: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<
     guard let context, let path, let size else { return nil }
     do {
         let loader = Unmanaged<ScriptLoader>.fromOpaque(context).takeUnretainedValue()
+        // The session loads these bytes right away and reports any defect itself; a separate trial load
+        // in a throwaway VM doubled the cost of every scene change.
         let script = try NutScript(loader.read(String(cString: path)))
-        // Validate loading; the VM traps unsupported instructions if execution reaches them.
-        try script.probe()
         let bytes = script.nativeClosure
         guard let output = malloc(bytes.count)?.assumingMemoryBound(to: UInt8.self) else { throw PortError("Script allocation failed") }
         bytes.copyBytes(to: output, count: bytes.count); size.pointee = bytes.count

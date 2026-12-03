@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <zstd.h>
 #include <squirrel.h>
+#include "VisualState.h"
 #include <sqstdmath.h>
 #include <cstring>
 #include <cstdio>
@@ -38,6 +39,8 @@ void tn_register_text(HSQUIRRELVM vm);
 void tn_describe_sprites(HSQUIRRELVM vm, std::string &out);
 void tn_describe_texts(HSQUIRRELVM vm, std::string &out);
 void tn_advance_sprites(HSQUIRRELVM vm, double seconds);
+void tn_gamepad_update();
+void tn_describe_sounds(HSQUIRRELVM vm, std::string &out);
 void tn_advance_sounds(HSQUIRRELVM vm, double seconds);
 void tn_advance_texts(HSQUIRRELVM vm, double seconds);
 CGImageRef tn_render_sprites(HSQUIRRELVM vm, int width, int height);
@@ -46,13 +49,25 @@ CGImageRef tn_render_texts(HSQUIRRELVM vm, CGImageRef background, int width, int
 void tn_update_sound_group(HSQUIRRELVM vm, const char *group, double volume);
 void tn_update_sound_type(HSQUIRRELVM vm, int type, double volume);
 struct VolumeFade { double value; double from; double target; double duration; double elapsed; int tempo; };
-struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump; std::string saveError;
+struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump; std::string saveError; std::vector<void *> cameras; TNEffects sceneEffects; bool sceneEffectsEnabled;double sceneEffectTimeScale;bool visualFileCallbacks;
     // Mware snapshot reference registry: creation-order sequence assigned by
     // CalcInstanceCreateOrder in game code, consumed by the snapshot walker
     // to emit stable per-instance order words (the trailing u32 of each INRE
     // section) and to resolve them on load.
     std::vector<SQInteger> referenceOrder;
-    std::array<std::chrono::steady_clock::time_point, 256> keyDownAt; int modalDepth; };
+    std::array<std::chrono::steady_clock::time_point, 256> keyDownAt; int modalDepth;
+    // Display settings last applied by SQApp.applySystemConfig (or seeded by the host); the host resizes the window from them.
+    int displayFullScreen; int displayFixedAspect; int displayWidth; int displayHeight; bool displaySeeded; unsigned displayRevision;
+    // Web link requested by SystemCall, handed to the host once.
+    std::string openURL; std::string takenURL;
+    // SQApp.exit: the session finishes at the end of the current step and the host quits.
+    bool exitRequested; bool rebootRequested;
+    // SQApp.setCursorPosition: game coordinates the host should move the pointer to, once.
+    bool cursorWarp; double cursorWarpX; double cursorWarpY; int cursorHidden;
+    // Folder with the host's converted movies (name.mp4 plus optional name.m4a).
+    std::string movieRoot;
+    // Wheel notches: the host queues them, each frame shows the script one (+1 up, -1 down).
+    int wheelPending; int wheel; };
 template<typename Map, typename Update>
 static void advanceVolumeFades(Map &fades, double ms, Update update) {
     for (auto it = fades.begin(); it != fades.end();) {
@@ -112,6 +127,11 @@ static SQInteger appConstructor(HSQUIRRELVM vm) {
     auto *app = new (std::nothrow) AppState;
     if (!app) return sq_throwerror(vm, "SQApp allocation failed");
     app->registry = &tn_apps(vm); app->registry->push_back(app);
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    if (context.displaySeeded) {
+        app->config.fullScreen = context.displayFullScreen; app->config.fixedAspect = context.displayFixedAspect;
+        app->config.screenW = context.displayWidth; app->config.screenH = context.displayHeight;
+    }
     sq_setinstanceup(vm, 1, app); sq_setreleasehook(vm, 1, releaseApp);
     return 0;
 }
@@ -184,7 +204,7 @@ static SQInteger cfgSetScreenSize(HSQUIRRELVM vm) {
         SQ_FAILED(sq_getinteger(vm, 2, &width)) || SQ_FAILED(sq_getinteger(vm, 3, &height)) ||
         width < 1 || width > 8192 || height < 1 || height > 8192)
         return sq_throwerror(vm, "Invalid screen size");
-    // ponytail: the window keeps its size; the stored size answers queries until a resize path exists.
+    // The host resizes the window when applySystemConfig publishes the stored size.
     static_cast<AppState *>(pointer)->config.screenW = width;
     static_cast<AppState *>(pointer)->config.screenH = height;
     return 0;
@@ -200,6 +220,79 @@ static SQInteger cfgGetScreenSize(HSQUIRRELVM vm) {
     sq_pushroottable(vm);
     sq_pushstring(vm, "SQMATH_RET_1", -1); sq_pushfloat(vm, size.first); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "SQMATH_RET_2", -1); sq_pushfloat(vm, size.second); sq_newslot(vm, -3, SQFalse);
+    sq_pop(vm, 1); return 0;
+}
+static SQInteger applySystemConfig(HSQUIRRELVM vm) {
+    SQUserPointer pointer = nullptr;
+    if (sq_gettop(vm) != 1 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer)
+        return sq_throwerror(vm, "SQApp.applySystemConfig expects an initialized app and no arguments");
+    const auto &config = static_cast<AppState *>(pointer)->config;
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    context.displayFullScreen = config.fullScreen != 0; context.displayFixedAspect = config.fixedAspect != 0;
+    context.displayWidth = (int)config.screenW; context.displayHeight = (int)config.screenH;
+    ++context.displayRevision;
+    return 0;
+}
+static AppState *appState(HSQUIRRELVM vm, SQInteger arguments, const char *message) {
+    SQUserPointer pointer = nullptr;
+    if (sq_gettop(vm) != arguments + 1 || SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &appTag)) || !pointer) { sq_throwerror(vm, message); return nullptr; }
+    return static_cast<AppState *>(pointer);
+}
+static SQInteger appExit(HSQUIRRELVM vm) {
+    if (!appState(vm, 0, "SQApp.exit expects an initialized app and no arguments")) return SQ_ERROR;
+    static_cast<Context *>(sq_getforeignptr(vm))->exitRequested = true; return 0;
+}
+static SQInteger setCursorPosition(HSQUIRRELVM vm) {
+    SQInteger x, y;
+    if (!appState(vm, 2, "SQApp.setCursorPosition expects x and y")) return SQ_ERROR;
+    if (sq_gettype(vm, 2) != OT_INTEGER || sq_gettype(vm, 3) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &x)) || SQ_FAILED(sq_getinteger(vm, 3, &y)) ||
+        x < -16384 || x > 16384 || y < -16384 || y > 16384) return sq_throwerror(vm, "Invalid cursor position");
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    // The scripts read the new position on the same frame, before the host has moved the real pointer.
+    context.mouseX = x; context.mouseY = y; context.cursorWarp = true; context.cursorWarpX = x; context.cursorWarpY = y;
+    return 0;
+}
+static SQInteger showCursor(HSQUIRRELVM vm) {
+    SQInteger visible;
+    if (!appState(vm, 1, "SQApp.showCursor expects one flag")) return SQ_ERROR;
+    if (sq_gettype(vm, 2) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &visible))) return sq_throwerror(vm, "Invalid cursor flag");
+    static_cast<Context *>(sq_getforeignptr(vm))->cursorHidden = visible == 0; return 0;
+}
+static SQInteger getCursor(HSQUIRRELVM vm) {
+    if (!appState(vm, 0, "SQApp.getCursor expects no arguments")) return SQ_ERROR;
+    sq_pushinteger(vm, 0); return 1;
+}
+// ponytail: whole-screen fades are composed by the scripts with sprites; these engine-level variants are validated and skipped.
+static SQInteger fadeoutScreen(HSQUIRRELVM vm) {
+    if (!appState(vm, 1, "SQApp.fadeoutScreen expects a duration")) return SQ_ERROR;
+    if (sq_gettype(vm, 2) != OT_INTEGER) return sq_throwerror(vm, "Invalid fadeout duration"); return 0;
+}
+static SQInteger fadeoutColor(HSQUIRRELVM vm) {
+    if (!appState(vm, 4, "SQApp.fadeoutColor expects a duration and a color")) return SQ_ERROR;
+    for (int i = 2; i <= 5; ++i) { SQFloat value; if (SQ_FAILED(sq_getfloat(vm, i, &value)) || !std::isfinite(value)) return sq_throwerror(vm, "Invalid fadeout argument"); }
+    return 0;
+}
+// Textures are decoded when a sprite is created, so preloading has nothing to hold.
+static SQInteger textureHint(HSQUIRRELVM vm) {
+    const SQChar *path = nullptr;
+    if (!appState(vm, 1, "SQApp texture preloading expects a path")) return SQ_ERROR;
+    if (SQ_FAILED(sq_getstring(vm, 2, &path)) || strlen(path) != (size_t)sq_getsize(vm, 2)) return sq_throwerror(vm, "Invalid texture path");
+    sq_pushinteger(vm, 0); return 1;
+}
+// This host has no touch screen: every contact index reports the idle state, like getTouchContactNum's 0.
+static SQInteger touchIndex(HSQUIRRELVM vm) {
+    SQInteger index;
+    if (!appState(vm, 1, "SQApp touch query expects a contact index")) return SQ_ERROR;
+    if (sq_gettype(vm, 2) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &index)) || index < 0 || index > 63) return sq_throwerror(vm, "Invalid touch contact index");
+    return 0;
+}
+static SQInteger touchZero(HSQUIRRELVM vm) { if (SQ_FAILED(touchIndex(vm))) return SQ_ERROR; sq_pushinteger(vm, 0); return 1; }
+static SQInteger touchFalse(HSQUIRRELVM vm) { if (SQ_FAILED(touchIndex(vm))) return SQ_ERROR; sq_pushbool(vm, SQFalse); return 1; }
+static SQInteger touchVector(HSQUIRRELVM vm) {
+    if (SQ_FAILED(touchIndex(vm))) return SQ_ERROR;
+    sq_pushroottable(vm);
+    sq_pushstring(vm, "SQMATH_RET_1", -1); sq_pushfloat(vm, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "SQMATH_RET_2", -1); sq_pushfloat(vm, 0); sq_newslot(vm, -3, SQFalse);
     sq_pop(vm, 1); return 0;
 }
 static SQInteger cfgPreset(HSQUIRRELVM vm) {
@@ -368,6 +461,14 @@ static void registerApp(HSQUIRRELVM vm) {
     sq_pushstring(vm, "isFullScreen", -1); sq_newclosure(vm, cfgGetFullScreen, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "setFrameRate", -1); sq_newclosure(vm, cfgSetFrameRate, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "getFrameRate", -1); sq_newclosure(vm, cfgGetFrameRate, 0); sq_newslot(vm, -3, SQFalse);
+    struct Extra { const char *name; SQFUNCTION function; };
+    for (auto extra : {Extra{"exit", appExit}, Extra{"setCursorPosition", setCursorPosition}, Extra{"showCursor", showCursor}, Extra{"getCursor", getCursor},
+                       Extra{"fadeoutScreen", fadeoutScreen}, Extra{"fadeoutColor", fadeoutColor}, Extra{"loadTexture", textureHint}, Extra{"unloadTexture", textureHint},
+                       Extra{"getTouchState", touchZero}, Extra{"getTouchTime", touchZero}, Extra{"isTouchMoving", touchFalse},
+                       Extra{"getTouchMove", touchVector}, Extra{"getTouchPosition", touchVector}, Extra{"getTouchVelocity", touchVector}}) {
+        sq_pushstring(vm, extra.name, -1); sq_newclosure(vm, extra.function, 0); sq_newslot(vm, -3, SQFalse);
+    }
+    sq_pushstring(vm, "applySystemConfig", -1); sq_newclosure(vm, applySystemConfig, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "applyPresetConfig", -1); sq_newclosure(vm, cfgPreset, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "setConfig_ScreenSize", -1); sq_newclosure(vm, cfgSetScreenSize, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "getConfig_ScreenSize", -1); sq_newclosure(vm, cfgGetScreenSize, 0); sq_newslot(vm, -3, SQFalse);
@@ -412,6 +513,18 @@ size_t tn_zstd_compress(const uint8_t *data, size_t size, uint8_t *out, size_t o
     size_t n = ZSTD_compress(out, out_size, data, size, ZSTD_CLEVEL_DEFAULT);
     return ZSTD_isError(n) ? 0 : n;
 }
+// Diagnostics: with TOTONO_STUBS=1 the process lists, on exit, how often the scripts called engine methods that are
+// accepted but not drawn yet. It tells which missing effect the game actually reaches.
+static std::map<std::string,long> stubCalls;
+void tn_note_stub(HSQUIRRELVM vm, const char *kind) {
+    static const bool enabled = getenv("TOTONO_STUBS") != nullptr;
+    if (!enabled) return;
+    static bool hooked = false;
+    if (!hooked) { hooked = true; atexit([] { for (auto &entry : stubCalls) fprintf(stderr, "STUB %s %ld\n", entry.first.c_str(), entry.second); }); }
+    SQStackInfos info; std::string name = kind;
+    if (SQ_SUCCEEDED(sq_stackinfos(vm, 0, &info)) && info.funcname) name += std::string(".") + info.funcname;
+    ++stubCalls[name];
+}
 void tn_sha256(const uint8_t *data, size_t size, uint8_t *out) { CC_SHA256(data, (CC_LONG)size, out); }
 static int mouseKey(int button) { return button == 1 ? 251 : button == 2 ? 252 : 253; }
 static SQInteger clearMouseInput(HSQUIRRELVM vm) {
@@ -421,7 +534,9 @@ static SQInteger clearMouseInput(HSQUIRRELVM vm) {
 }
 static SQInteger getMouseWheelState(HSQUIRRELVM vm) {
     if(sq_gettop(vm)!=1)return sq_throwerror(vm,"getMouseWheelState expects no arguments");
-    sq_pushinteger(vm,0);return 1;
+    // MOUSE_INPUT_STATE_WHEEL_SPIN_UP 6, _DOWN 5, _STATIC 4.
+    auto wheel=static_cast<Context *>(sq_getforeignptr(vm))->wheel;
+    sq_pushinteger(vm,wheel>0?6:wheel<0?5:4);return 1;
 }
 template<int button> static SQInteger mouseState(HSQUIRRELVM vm) {
     if(sq_gettop(vm)!=1)return sq_throwerror(vm,"Mouse state expects no arguments");
@@ -482,6 +597,7 @@ std::map<std::string,double> &tn_group_volumes(HSQUIRRELVM vm) { return static_c
 std::vector<void *> &tn_apps(HSQUIRRELVM vm) { return static_cast<Context *>(sq_getforeignptr(vm))->apps; }
 std::vector<void *> &tn_sprites(HSQUIRRELVM vm) { return static_cast<Context *>(sq_getforeignptr(vm))->sprites; }
 std::vector<void *> &tn_texts(HSQUIRRELVM vm) { return static_cast<Context *>(sq_getforeignptr(vm))->texts; }
+const std::string &tn_movie_root(HSQUIRRELVM vm) { return static_cast<Context *>(sq_getforeignptr(vm))->movieRoot; }
 const std::string &tn_save_root(HSQUIRRELVM vm) { return static_cast<Context *>(sq_getforeignptr(vm))->saveRoot; }
 static SQInteger setWindowTitle(HSQUIRRELVM vm) {
     SQUserPointer pointer = nullptr; const SQChar *title = nullptr;
@@ -530,9 +646,17 @@ static SQInteger importScript(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getstring(vm, 2, &path)) || strlen(path) != (size_t)sq_getsize(vm, 2))
         return sq_throwerror(vm, "Script import expects exactly one path without embedded NUL");
     if (context->active.size() >= 64 || !context->active.insert(path).second) return sq_throwerror(vm, "Recursive Import cycle or depth limit");
+    // TOTONO_TRACE lists every imported script on stderr, to follow the story flow while diagnosing.
+    static const bool trace = getenv("TOTONO_TRACE") != nullptr;
+    if (trace) fprintf(stderr, "Import %s\n", path);
     char error[4096] = {}; size_t size = 0;
     uint8_t *bytes = context->loader(context->user, path, &size, error, sizeof(error));
-    if (!bytes) { context->active.erase(path); return sq_throwerror(vm, error); }
+    if (!bytes) {
+        context->active.erase(path);
+        // Translation overlays are optional: scripts without text (z9999) ship no lang/ file and the boot script imports one unconditionally.
+        if (!strncmp(path, "lang/", 5) && !strncmp(error, "Missing game resource", 21)) return 0;
+        return sq_throwerror(vm, error);
+    }
     Input input {bytes, size, 0};
     SQRESULT result = loadScriptPayload(vm, input, true); free(bytes);
     if (SQ_SUCCEEDED(result)) { sq_pushroottable(vm); result = sq_call(vm, 1, SQFalse, SQTrue); }
@@ -683,7 +807,8 @@ static SQInteger formatString(HSQUIRRELVM vm) {
         out += chunk;
         ++arg;
     }
-    if (arg <= top) return sq_throwerror(vm, "too many arguments for format");
+    // Extra arguments are ignored, as in Squirrel's own format: a translated line may drop a placeholder
+    // the script still fills (e2221 formats a patched string that no longer has its %s).
     sq_pushstring(vm, out.c_str(), out.size());
     return 1;
 }
@@ -761,8 +886,15 @@ static SQInteger deserializeRootTable(HSQUIRRELVM vm) {
     }
 }
 static char cameraTag;
-struct CameraState { double pos[3] = {0, 0, 0}, look[3] = {0, 0, 0}, up[3] = {0, 1, 0}, rot[3] = {0, 0, 0}, fov = 60, aspect = 0; bool fixedLook = false; };
-static SQInteger releaseCamera(SQUserPointer pointer, SQInteger) { delete static_cast<CameraState *>(pointer); return 0; }
+struct CameraState {
+    std::vector<void *> *registry=nullptr; std::string name;
+    double pos[3]={0,0,0},look[3]={0,0,1},up[3]={0,1,0},rot[3]={0,0,0},fov=60,aspect=0,nearClip=.01,farClip=1e9,orthoWidth=1024,orthoHeight=576,timeScale=1;
+    bool fixedLook=false,ortho=false,scene=false; TNTrack motion,rotation;
+    std::vector<std::array<double,3>> path; TNTrack pathClock;
+    struct Frame {std::array<double,3> pos,rot;double fov,time,curve;};std::vector<Frame> timeline;bool timelineActive=false;
+    TNTrack shakePower; double shakePeriod=17; bool randomShake=false;int shakeInterpolation=0,shakeBeatTempo=0;
+};
+static SQInteger releaseCamera(SQUserPointer pointer, SQInteger) { auto c=static_cast<CameraState *>(pointer);c->registry->erase(std::remove(c->registry->begin(),c->registry->end(),c),c->registry->end());delete c; return 0; }
 static CameraState &camera(HSQUIRRELVM vm) {
     SQUserPointer pointer = nullptr;
     if (SQ_FAILED(sq_getinstanceup(vm, 1, &pointer, &cameraTag)) || !pointer) throw std::runtime_error("Invalid SQCamera instance");
@@ -782,19 +914,40 @@ static void camResults(HSQUIRRELVM vm, double x, double y, double z) {
     for (int i = 0; i < 3; ++i) { sq_pushstring(vm, names[i], -1); sq_pushfloat(vm, values[i]); sq_newslot(vm, -3, SQFalse); }
     sq_pop(vm, 1);
 }
-static SQInteger camDrop(HSQUIRRELVM vm) {
-    // ponytail: 3D camera motion needs a 3D scene graph; validated calls are dropped (instant model).
-    for (SQInteger i = 2; i <= sq_gettop(vm) && i <= 11; ++i) {
-        auto kind = sq_gettype(vm, i);
-        if (kind == OT_INTEGER || kind == OT_FLOAT) { SQFloat value; if (SQ_FAILED(sq_getfloat(vm, i, &value)) || !std::isfinite(value)) throw std::runtime_error("Nonfinite camera argument"); }
-        else if (kind == OT_STRING) { const SQChar *text = nullptr; if (SQ_FAILED(sq_getstring(vm, i, &text)) || strlen(text) != (size_t)sq_getsize(vm, i) || sq_getsize(vm, i) > 4096) throw std::runtime_error("Invalid camera string"); }
-        else if (kind != OT_BOOL && kind != OT_NULL) throw std::runtime_error("Unsupported camera argument");
+static SQInteger camAction(HSQUIRRELVM vm) {
+    const char *raw=nullptr;sq_getstring(vm,-1,&raw);std::string name=raw?raw:"";sq_pop(vm,1);auto &c=camera(vm);int n=int(sq_gettop(vm))-1;
+    auto value=[&](int i){return camNumber(vm,i);};
+    if(name=="setSceneCamera"){if(n!=0)throw std::runtime_error("Scene camera expects no arguments");for(auto p:static_cast<Context *>(sq_getforeignptr(vm))->cameras)static_cast<CameraState *>(p)->scene=false;c.scene=true;return 0;}
+    TNTrack *track=(name=="isMoving"||name.find("Move")!=std::string::npos)?&c.motion:(name=="isRotating"||name.find("Rotate")!=std::string::npos)?&c.rotation:name.find("Shake")!=std::string::npos?&c.shakePower:&c.pathClock;
+    if(name.compare(0,3,"get")==0){if(n!=0)throw std::runtime_error("Camera timer expects no arguments");sq_pushinteger(vm,track->elapsed);return 1;}
+    if(name.compare(0,2,"is")==0){if(n!=0)throw std::runtime_error("Camera flag expects no arguments");sq_pushbool(vm,track->active());return 1;}
+    if(name.find("Timer")!=std::string::npos){if(n!=1)throw std::runtime_error("Camera timer expects one number");auto ms=value(2);if(ms<0||ms>86400000)throw std::runtime_error("Invalid camera timer");track->seek(ms);tn_advance_cameras(vm,0);return 0;}
+    if(name.compare(0,5,"reset")==0){if(n!=0)throw std::runtime_error("Camera path reset expects no arguments");c.motion.value={{c.pos[0],c.pos[1],c.pos[2]}};c.rotation.value={{c.rot[0],c.rot[1],c.rot[2]}};c.motion.duration=c.motion.elapsed=c.rotation.duration=c.rotation.elapsed=0;c.path.clear();c.timeline.clear();c.pathClock=TNTrack();c.timelineActive=false;return 0;}
+    if(name=="setBezier3D"){if(n!=3)throw std::runtime_error("Camera path point expects three numbers");if(c.path.size()>=1024)throw std::runtime_error("Camera path limit reached");c.path.push_back({{value(2),value(3),value(4)}});return 0;}
+    auto vector=[&](int index){std::array<double,3> out;for(int i=0;i<3;++i){sq_pushstring(vm,i==0?"x":i==1?"y":"z",-1);if(SQ_FAILED(sq_get(vm,index)))throw std::runtime_error("Missing camera vector component");out[i]=camNumber(vm,-1);sq_pop(vm,1);}return out;};
+    if(name=="setTimeline"){
+        if(n!=5||c.timeline.size()>=1024)throw std::runtime_error("Camera timeline expects position, rotation, fov, time and curve");
+        CameraState::Frame frame{vector(2),vector(3),value(4),value(5),value(6)};
+        if(frame.fov<=0||frame.fov>=180||frame.time<0||frame.time>86400000||frame.curve<0||frame.curve>1)throw std::runtime_error("Invalid camera timeline frame");
+        c.timeline.push_back(frame);return 0;
     }
-    if (sq_gettop(vm) > 11) throw std::runtime_error("Too many camera arguments");
-    camera(vm); return 0;
+    if(name=="beginBezier"||name=="beginTimeline"){
+        if(n!=2)throw std::runtime_error("Camera path expects duration and tempo");auto ms=value(2),curve=sq_gettype(vm,3)==OT_NULL?0:value(3);
+        if(ms<0||ms>86400000||curve<0||curve>60||curve!=floor(curve))throw std::runtime_error("Invalid camera path timing");
+        c.timelineActive=name=="beginTimeline";c.pathClock.value={{0,0,0}};c.pathClock.set({{1,0,0}},ms,int(curve));
+        if(ms==0){if(!c.timelineActive&&!c.path.empty()){for(int i=0;i<3;++i)c.pos[i]=c.path.back()[i];c.motion.value={{c.pos[0],c.pos[1],c.pos[2]}};}tn_advance_cameras(vm,0);}return 0;
+    }
+    if(name.find("shake")!=std::string::npos||name.find("Shake")!=std::string::npos){
+        std::array<double,3> start,end;int first=2;
+        if(n==7){start=vector(2);end=vector(3);first=4;}
+        else if(n==5){for(int v=0;v<2;++v)for(int i=0;i<3;++i){std::string key="SQMATH_V3_"+std::to_string(v+1)+"_"+(i==0?"X":i==1?"Y":"Z");sq_pushroottable(vm);sq_pushstring(vm,key.c_str(),-1);if(SQ_FAILED(sq_get(vm,-2)))throw std::runtime_error("Missing camera shake vector");(v?end:start)[i]=camNumber(vm,-1);sq_pop(vm,2);}}
+        else throw std::runtime_error("Camera shake expects two vectors and five integers, or five integers with SQMATH vectors");
+        auto period=value(first),interpolation=value(first+1),ms=value(first+2),curve=sq_gettype(vm,first+3)==OT_NULL?0:value(first+3),beat=sq_gettype(vm,first+4)==OT_NULL?0:value(first+4);
+        if(period<1||ms<0||ms>86400000||curve<0||curve>60||interpolation<0||interpolation>60||beat<0||beat>60)throw std::runtime_error("Invalid camera shake timing");
+        c.shakeInterpolation=int(interpolation);c.shakeBeatTempo=int(beat);c.shakePeriod=period;c.randomShake=name.find("random")!=std::string::npos;c.shakePower.value=start;c.shakePower.set(end,ms,int(curve));return 0;
+    }
+    throw std::runtime_error("Unknown camera action "+name);
 }
-static SQInteger camFalse(HSQUIRRELVM vm) { if (sq_gettop(vm) != 1) throw std::runtime_error("Camera flag expects no arguments"); camera(vm); sq_pushbool(vm, SQFalse); return 1; }
-static SQInteger camZero(HSQUIRRELVM vm) { if (sq_gettop(vm) != 1) throw std::runtime_error("Camera timer expects no arguments"); camera(vm); sq_pushinteger(vm, 0); return 1; }
 template<SQFUNCTION function> SQInteger camChecked(HSQUIRRELVM vm) { try { return function(vm); } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); } }
 static SQInteger camConstruct(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 2) return sq_throwerror(vm, "SQCamera expects a name");
@@ -804,7 +957,9 @@ static SQInteger camConstruct(HSQUIRRELVM vm) {
     SQUserPointer existing = nullptr;
     if (SQ_FAILED(sq_getinstanceup(vm, 1, &existing, &cameraTag)) || existing)
         return sq_throwerror(vm, "Camera already initialized");
-    sq_setinstanceup(vm, 1, new (std::nothrow) CameraState); sq_setreleasehook(vm, 1, releaseCamera);
+    auto &registry=static_cast<Context *>(sq_getforeignptr(vm))->cameras;
+    if(registry.size()>=128)return sq_throwerror(vm,"Camera limit reached");
+    auto c=new CameraState;c->name=name;c->registry=&registry;registry.push_back(c);sq_setinstanceup(vm,1,c);sq_setreleasehook(vm,1,releaseCamera);
     return 0;
 }
 static SQInteger camCreate(HSQUIRRELVM vm, bool ortho) {
@@ -813,8 +968,10 @@ static SQInteger camCreate(HSQUIRRELVM vm, bool ortho) {
         auto &state = camera(vm);
         double values[4];
         for (int i = 0; i < 4; ++i) values[i] = camNumber(vm, i + 2);
-        if (ortho) { if (values[0] <= 0 || values[1] <= 0) return sq_throwerror(vm, "Ortho size must be positive"); state.aspect = values[0] / values[1]; }
-        else { if (values[0] <= 0 || values[1] <= 0) return sq_throwerror(vm, "Camera fov and aspect must be positive"); state.fov = values[0]; state.aspect = values[1]; }
+        if(values[2]<=0||values[3]<=values[2])return sq_throwerror(vm,"Invalid camera clipping planes");
+        state.nearClip=values[2];state.farClip=values[3];state.ortho=ortho;
+        if (ortho) {state.orthoWidth=values[0];state.orthoHeight=values[1]; if (values[0] <= 0 || values[1] <= 0) return sq_throwerror(vm, "Ortho size must be positive"); state.aspect = values[0] / values[1]; }
+        else { if (values[0] <= 0 || values[0]>=180 || values[1] <= 0) return sq_throwerror(vm, "Camera fov and aspect must be positive"); state.fov = values[0]; state.aspect = values[1]; }
         return 0;
     } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
 }
@@ -836,13 +993,15 @@ static SQInteger camTeleport(HSQUIRRELVM vm) {
     try {
         auto &state = camera(vm);
         double target[3]; camVec3(vm, 2, target);
+        double milliseconds=0;int curve=0;
         if (top == 6) {
             auto time = camNumber(vm, 5);
             SQInteger tempo;
             if (time < 0 || time > 86400000 || sq_gettype(vm, 6) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 6, &tempo)) || tempo < 0 || tempo > 60)
                 return sq_throwerror(vm, "Invalid camera move time or tempo");
+            milliseconds=time;curve=int(tempo);
         }
-        state.pos[0] = target[0]; state.pos[1] = target[1]; state.pos[2] = target[2]; return 0;
+        state.pathClock.duration=0;state.timelineActive=false;state.motion.value={{state.pos[0],state.pos[1],state.pos[2]}};state.motion.set({{target[0],target[1],target[2]}},milliseconds,curve);for(int i=0;i<3;++i)state.pos[i]=state.motion.value[i];return 0;
     } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
 }
 static SQInteger camRotate(HSQUIRRELVM vm) {
@@ -851,13 +1010,15 @@ static SQInteger camRotate(HSQUIRRELVM vm) {
     try {
         auto &state = camera(vm);
         double target[3]; camVec3(vm, 2, target);
+        double milliseconds=0;int curve=0;
         if (top == 6) {
             auto time = camNumber(vm, 5);
             SQInteger tempo;
             if (time < 0 || time > 86400000 || sq_gettype(vm, 6) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 6, &tempo)) || tempo < 0 || tempo > 60)
                 return sq_throwerror(vm, "Invalid camera rotate time or tempo");
+            milliseconds=time;curve=int(tempo);
         }
-        state.rot[0] = target[0]; state.rot[1] = target[1]; state.rot[2] = target[2]; return 0;
+        state.rotation.value={{state.rot[0],state.rot[1],state.rot[2]}};state.rotation.set({{target[0],target[1],target[2]}},milliseconds,curve);for(int i=0;i<3;++i)state.rot[i]=state.rotation.value[i];return 0;
     } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
 }
 static SQInteger camDelta(HSQUIRRELVM vm) {
@@ -865,7 +1026,7 @@ static SQInteger camDelta(HSQUIRRELVM vm) {
     try {
         auto &state = camera(vm);
         double delta[3]; camVec3(vm, 2, delta);
-        state.pos[0] += delta[0]; state.pos[1] += delta[1]; state.pos[2] += delta[2]; return 0;
+        state.pos[0] += delta[0]; state.pos[1] += delta[1]; state.pos[2] += delta[2];state.motion.value={{state.pos[0],state.pos[1],state.pos[2]}};state.motion.duration=state.motion.elapsed=0;return 0;
     } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
 }
 static SQInteger camVecResults(HSQUIRRELVM vm, const double *values) {
@@ -897,49 +1058,31 @@ static SQInteger camSetFixedLook(HSQUIRRELVM vm) {
 static SQInteger camScreenSize(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 2) return sq_throwerror(vm, "Camera screen size expects one depth");
     try {
-        (void)camNumber(vm, 2);
+        double depth=std::abs(camNumber(vm,2));
         auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
-        camResults(vm, (double)context.width, (double)context.height, 0);
-        // ponytail: no 3D projection exists; report the screen extent until one does.
+        auto &c=camera(vm);double h=c.ortho?c.orthoHeight:2*depth*std::tan(c.fov*M_PI/360);double w=c.ortho?c.orthoWidth:h*(c.aspect>0?c.aspect:double(context.width)/context.height);camResults(vm,w,h,0);
         return 0;
     } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
 }
-static SQInteger camSerialize(HSQUIRRELVM vm) {
-    if (sq_gettop(vm) != 1) return sq_throwerror(vm, "Camera serialize expects no arguments");
-    try { camera(vm); sq_newtable(vm); return 1; }
-    catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
-}
-static SQInteger camDeserialize(HSQUIRRELVM vm) {
-    if (sq_gettop(vm) != 2 || sq_gettype(vm, 2) != OT_TABLE) return sq_throwerror(vm, "Camera deserialize expects one table");
-    try { camera(vm); return 0; }
-    catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
-}
-static SQInteger camSetTimeScale(HSQUIRRELVM vm) {
-    if (sq_gettop(vm) != 2) return sq_throwerror(vm, "Camera time scale expects one number");
-    try {
-        auto value = camNumber(vm, 2);
-        if (value < 0) return sq_throwerror(vm, "Negative camera time scale");
-        return 0;
-    } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
-}
+static SQInteger camSetTimeScale(HSQUIRRELVM vm){try {if(sq_gettop(vm)!=2)throw std::runtime_error("Camera timescale expects one number");auto scale=camNumber(vm,2);if(scale<0||scale>1000)throw std::runtime_error("Invalid camera timescale");camera(vm).timeScale=scale;return 0;}catch(const std::exception &e){return sq_throwerror(vm,e.what());}}
 static void tn_register_camera(HSQUIRRELVM vm) {
     sq_pushroottable(vm); sq_pushstring(vm, "SQCamera", -1); sq_newclass(vm, SQFalse); sq_settypetag(vm, -1, &cameraTag);
     struct Method { const char *name; SQFUNCTION fn; };
     const Method methods[] = {
         {"constructor", camConstruct}, {"create", camCreatePersp}, {"createOrtho", camCreateOrtho},
         {"lookAt", camLook}, {"setUp", camUp}, {"move3D", camTeleport}, {"rotate", camRotate}, {"moveDelta", camDelta},
-        {"shake3D", camChecked<camDrop>}, {"randomShake3D", camChecked<camDrop>}, {"setTimeScale", camSetTimeScale},
+        {"shake3D", camChecked<camAction>}, {"randomShake3D", camChecked<camAction>}, {"shake", camChecked<camAction>}, {"randomShake", camChecked<camAction>}, {"setTimeScale", camSetTimeScale},
         {"getMove", camGetMove}, {"getRotate", camGetRotate}, {"getPosition", camGetPosition}, {"getLookAt", camGetLookAt},
-        {"getFov", camGetFov}, {"isMoving", camChecked<camFalse>}, {"isRotating", camChecked<camFalse>},
-        {"setSceneCamera", camChecked<camDrop>}, {"resetBezier", camChecked<camDrop>}, {"setBezier3D", camChecked<camDrop>}, {"beginBezier", camChecked<camDrop>},
-        {"getBezierTimer", camChecked<camZero>}, {"setBezierTimer", camChecked<camDrop>}, {"resetTimeline", camChecked<camDrop>}, {"setTimeline", camChecked<camDrop>},
-        {"beginTimeline", camChecked<camDrop>}, {"getTimelineTimer", camChecked<camZero>}, {"setTimelineTimer", camChecked<camDrop>},
+        {"getFov", camGetFov}, {"isMoving", camChecked<camAction>}, {"isRotating", camChecked<camAction>},
+        {"setSceneCamera", camChecked<camAction>}, {"resetBezier", camChecked<camAction>}, {"setBezier3D", camChecked<camAction>}, {"beginBezier", camChecked<camAction>},
+        {"getBezierTimer", camChecked<camAction>}, {"setBezierTimer", camChecked<camAction>}, {"resetTimeline", camChecked<camAction>}, {"setTimeline", camChecked<camAction>},
+        {"beginTimeline", camChecked<camAction>}, {"getTimelineTimer", camChecked<camAction>}, {"setTimelineTimer", camChecked<camAction>},
         {"setFixedLookAt", camSetFixedLook}, {"isFixedLookAt", camFixedLook},
-        {"calcScreenSize", camScreenSize}, {"serialize", camSerialize}, {"deserialize", camDeserialize},
-        {"setMoveTimer", camChecked<camDrop>}, {"setRotateTimer", camChecked<camDrop>}, {"setShakeTimer", camChecked<camDrop>},
-        {"getMoveTimer", camChecked<camZero>}, {"getRotateTimer", camChecked<camZero>}, {"getShakeTimer", camChecked<camZero>},
+        {"calcScreenSize", camScreenSize}, {"serialize", tn_visual_serialize}, {"deserialize", tn_visual_deserialize},
+        {"setMoveTimer", camChecked<camAction>}, {"setRotateTimer", camChecked<camAction>}, {"setShakeTimer", camChecked<camAction>},
+        {"getMoveTimer", camChecked<camAction>}, {"getRotateTimer", camChecked<camAction>}, {"getShakeTimer", camChecked<camAction>},
     };
-    for (auto method : methods) { sq_pushstring(vm, method.name, -1); sq_newclosure(vm, method.fn, 0); sq_newslot(vm, -3, SQFalse); }
+    for (auto method : methods) { sq_pushstring(vm, method.name, -1);if(method.fn==camChecked<camAction>){sq_pushstring(vm,method.name,-1);sq_newclosure(vm,method.fn,1);}else sq_newclosure(vm,method.fn,0);sq_setnativeclosurename(vm,-1,method.name);sq_newslot(vm, -3, SQFalse); }
     sq_newslot(vm, -3, SQFalse); sq_pop(vm, 1);
 }
 static SQInteger setClearTrue(HSQUIRRELVM vm) {
@@ -947,6 +1090,124 @@ static SQInteger setClearTrue(HSQUIRRELVM vm) {
     if(sq_gettop(vm)!=2||SQ_FAILED(sq_getinteger(vm,2,&value))||(value!=0&&value!=1))return sq_throwerror(vm,"SetClearTrue expects 0 or 1");
     // ponytail: the local save owns clear state; add store/achievement sync when a host service exists.
     return 0;
+}
+static SQInteger systemCall(HSQUIRRELVM vm) {
+    const SQChar *command = nullptr;
+    if (sq_gettop(vm) != 2 || SQ_FAILED(sq_getstring(vm, 2, &command)) || sq_getsize(vm, 2) > 2048 ||
+        strlen(command) != (size_t)sq_getsize(vm, 2))
+        return sq_throwerror(vm, "SystemCall expects a command of at most 2048 bytes without NUL");
+    // The scripts pass web links and, on F1, the save folder to show. Other Windows shell commands have no macOS equivalent and report failure.
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    bool web = !strncmp(command, "http://", 7) || !strncmp(command, "https://", 8);
+    for (const SQChar *c = command; web && *c; ++c) if ((unsigned char)*c <= 0x20 || *c == 0x7F) web = false;
+    bool folder = !web && !context.saveRoot.empty() && context.saveRoot == command;
+    if (web) context.openURL = command;
+    if (folder) context.openURL = "file://" + context.saveRoot;
+    sq_pushinteger(vm, web || folder ? 0 : -1); return 1;
+}
+// The story restarts the program at some points; the host tears the session down and boots a new one.
+static SQInteger rebootRequest(HSQUIRRELVM vm) {
+    if (sq_gettop(vm) != 1) return sq_throwerror(vm, "RebootRequest expects no arguments");
+    static_cast<Context *>(sq_getforeignptr(vm))->rebootRequested = true; return 0;
+}
+// Vector and quaternion helpers. Mware passes operands through root-table slots (SQMATH_V3_1_X ...) and
+// reads results from SQMATH_RET_n, like the getters on sprites and cameras.
+static double mathIn(HSQUIRRELVM vm, const char *name) {
+    SQFloat value = 0;
+    sq_pushroottable(vm); sq_pushstring(vm, name, -1);
+    bool ok = SQ_SUCCEEDED(sq_get(vm, -2)) && SQ_SUCCEEDED(sq_getfloat(vm, -1, &value)) && std::isfinite(value);
+    sq_settop(vm, 1);
+    if (!ok) throw std::runtime_error(std::string("Math operand is not a finite number: ") + name);
+    return value;
+}
+static void mathOut(HSQUIRRELVM vm, std::initializer_list<double> values) {
+    sq_pushroottable(vm); int index = 1;
+    for (auto value : values) {
+        auto name = "SQMATH_RET_" + std::to_string(index++);
+        sq_pushstring(vm, name.c_str(), -1); sq_pushfloat(vm, (SQFloat)value); sq_newslot(vm, -3, SQFalse);
+    }
+    sq_pop(vm, 1);
+}
+struct V3 { double x, y, z; };
+struct Quat { double x, y, z, w; };
+static V3 mathV3(HSQUIRRELVM vm, int n) {
+    std::string base = "SQMATH_V3_" + std::to_string(n) + "_";
+    return {mathIn(vm, (base + "X").c_str()), mathIn(vm, (base + "Y").c_str()), mathIn(vm, (base + "Z").c_str())};
+}
+static Quat mathQ(HSQUIRRELVM vm, int n) {
+    std::string base = "SQMATH_Q_" + std::to_string(n) + "_";
+    return {mathIn(vm, (base + "X").c_str()), mathIn(vm, (base + "Y").c_str()), mathIn(vm, (base + "Z").c_str()), mathIn(vm, (base + "W").c_str())};
+}
+static Quat quatMul(const Quat &a, const Quat &b) {
+    return {a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y, a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
+            a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w, a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z};
+}
+static Quat quatAxis(V3 axis, double degrees) {
+    double length = std::sqrt(axis.x*axis.x + axis.y*axis.y + axis.z*axis.z), half = degrees * M_PI / 360;
+    if (length == 0) return {0, 0, 0, 1};
+    double s = std::sin(half) / length;
+    return {axis.x*s, axis.y*s, axis.z*s, std::cos(half)};
+}
+static V3 quatRotate(const Quat &q, V3 v) {
+    Quat p {v.x, v.y, v.z, 0}, c {-q.x, -q.y, -q.z, q.w}, r = quatMul(quatMul(q, p), c);
+    return {r.x, r.y, r.z};
+}
+// ponytail: angles are taken as degrees and Euler turns apply roll (z), then pitch (x), then yaw (y), the Direct3D order.
+// The scripts only reach these through 3D camera moves; confirm against an engine capture if a scene looks wrong.
+static Quat quatEuler(V3 degrees) {
+    return quatMul(quatAxis({0, 1, 0}, degrees.y), quatMul(quatAxis({1, 0, 0}, degrees.x), quatAxis({0, 0, 1}, degrees.z)));
+}
+template<int op> static SQInteger mathOp(HSQUIRRELVM vm) {
+    try {
+        if (sq_gettop(vm) != 1) throw std::runtime_error("SQMATH helpers take their operands from the root table");
+        if (op < 12) {
+            V3 a = mathV3(vm, 1);
+            if (op == 0) { V3 b = mathV3(vm, 2); mathOut(vm, {a.x + b.x, a.y + b.y, a.z + b.z}); }
+            else if (op == 1) { V3 b = mathV3(vm, 2); mathOut(vm, {a.x - b.x, a.y - b.y, a.z - b.z}); }
+            else if (op == 2) { V3 b = mathV3(vm, 2); mathOut(vm, {a.x*b.x + a.y*b.y + a.z*b.z}); }
+            else if (op == 3) { V3 b = mathV3(vm, 2); mathOut(vm, {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x}); }
+            else if (op == 4) { double s = mathIn(vm, "SQMATH_V3_2_X"); mathOut(vm, {a.x*s, a.y*s, a.z*s}); }
+            else if (op == 5) { double s = mathIn(vm, "SQMATH_V3_2_X"); if (s == 0) throw std::runtime_error("Vector division by zero"); mathOut(vm, {a.x/s, a.y/s, a.z/s}); }
+            else if (op == 6) { double l = std::sqrt(a.x*a.x + a.y*a.y + a.z*a.z); if (l == 0) mathOut(vm, {0, 0, 0}); else mathOut(vm, {a.x/l, a.y/l, a.z/l}); }
+            else if (op == 7) mathOut(vm, {a.x*a.x + a.y*a.y + a.z*a.z});
+            else if (op == 8) mathOut(vm, {std::sqrt(a.x*a.x + a.y*a.y + a.z*a.z)});
+            else if (op == 9) { V3 r = quatRotate(quatEuler(mathV3(vm, 2)), a); mathOut(vm, {r.x, r.y, r.z}); }
+            else if (op == 10) { V3 r = quatRotate(quatAxis(mathV3(vm, 2), mathIn(vm, "SQMATH_Q_1_X")), a); mathOut(vm, {r.x, r.y, r.z}); }
+            else { V3 r = quatRotate(mathQ(vm, 1), a); mathOut(vm, {r.x, r.y, r.z}); }
+        } else if (op == 20) { Quat q = quatEuler(mathV3(vm, 1)); mathOut(vm, {q.x, q.y, q.z, q.w}); }
+        else if (op == 21) { Quat q = quatAxis(mathV3(vm, 1), mathIn(vm, "SQMATH_V3_2_X")); mathOut(vm, {q.x, q.y, q.z, q.w}); }
+        else {
+            Quat a = mathQ(vm, 1);
+            double lengthSq = a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+            if (op == 12) { Quat b = mathQ(vm, 2); mathOut(vm, {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}); }
+            else if (op == 13) { Quat b = mathQ(vm, 2); mathOut(vm, {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}); }
+            else if (op == 14) { Quat r = quatMul(a, mathQ(vm, 2)); mathOut(vm, {r.x, r.y, r.z, r.w}); }
+            else if (op == 15) { Quat b = mathQ(vm, 2); mathOut(vm, {a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w}); }
+            else if (op == 16) { double l = std::sqrt(lengthSq); if (l == 0) mathOut(vm, {0, 0, 0, 1}); else mathOut(vm, {a.x/l, a.y/l, a.z/l, a.w/l}); }
+            else if (op == 17) mathOut(vm, {lengthSq});
+            else if (op == 18) mathOut(vm, {std::sqrt(lengthSq)});
+            else mathOut(vm, {-a.x, -a.y, -a.z, a.w});
+        }
+        return 0;
+    } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
+}
+static void registerMath(HSQUIRRELVM vm) {
+    struct Entry { const char *name; SQFUNCTION function; };
+    const Entry entries[] = {
+        {"SQMATH_V3_Add", mathOp<0>}, {"SQMATH_V3_Sub", mathOp<1>}, {"SQMATH_V3_Dot", mathOp<2>}, {"SQMATH_V3_Cross", mathOp<3>},
+        {"SQMATH_V3_MulS", mathOp<4>}, {"SQMATH_V3_DivS", mathOp<5>}, {"SQMATH_V3_Norm", mathOp<6>}, {"SQMATH_V3_LenSq", mathOp<7>},
+        {"SQMATH_V3_Len", mathOp<8>}, {"SQMATH_V3_RotZXY", mathOp<9>}, {"SQMATH_V3_RotAxis", mathOp<10>}, {"SQMATH_V3_RotQ", mathOp<11>},
+        {"SQMATH_Q_Add", mathOp<12>}, {"SQMATH_Q_Sub", mathOp<13>}, {"SQMATH_Q_Mul", mathOp<14>}, {"SQMATH_Q_Dot", mathOp<15>},
+        {"SQMATH_Q_Norm", mathOp<16>}, {"SQMATH_Q_LenSq", mathOp<17>}, {"SQMATH_Q_Len", mathOp<18>}, {"SQMATH_Q_Conj", mathOp<19>},
+        {"SQMATH_Q_RotXYZ", mathOp<20>}, {"SQMATH_Q_RotAxis", mathOp<21>}};
+    sq_pushroottable(vm);
+    for (auto entry : entries) { sq_pushstring(vm, entry.name, -1); sq_newclosure(vm, entry.function, 0); sq_newslot(vm, -3, SQFalse); }
+    // The wrappers assign the operand slots with plain sets, so they must exist beforehand.
+    for (const char *slot : {"SQMATH_V3_1_X", "SQMATH_V3_1_Y", "SQMATH_V3_1_Z", "SQMATH_V3_2_X", "SQMATH_V3_2_Y", "SQMATH_V3_2_Z",
+                             "SQMATH_Q_1_X", "SQMATH_Q_1_Y", "SQMATH_Q_1_Z", "SQMATH_Q_1_W", "SQMATH_Q_2_X", "SQMATH_Q_2_Y", "SQMATH_Q_2_Z", "SQMATH_Q_2_W"}) {
+        sq_pushstring(vm, slot, -1); sq_pushfloat(vm, 0); sq_newslot(vm, -3, SQFalse);
+    }
+    sq_pop(vm, 1);
 }
 struct TNSession {
     HSQUIRRELVM vm;
@@ -972,16 +1233,17 @@ TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int heig
     auto *session = new TNSession;
     session->vm = sq_open(1024);
     session->context = Context {{}, loader, user, {}, width, height};
+    session->context.sceneEffectsEnabled=true;session->context.sceneEffectTimeScale=1;
     HSQUIRRELVM vm = session->vm;
     sq_setforeignptr(vm, &session->context);
     sq_setcompilererrorhandler(vm, compileError);
     sq_newclosure(vm, reportError, 0); sq_seterrorhandler(vm);
     sq_pushroottable(vm); sqstd_register_mathlib(vm); sq_pop(vm, 1);
     registerApp(vm);
+    registerMath(vm);
     tn_register_file(vm);
     tn_register_sound(vm);
     tn_register_sprite(vm);
-    tn_register_camera(vm);
     tn_register_camera(vm);
     tn_register_render_target(vm);
     tn_register_mask(vm);
@@ -995,6 +1257,8 @@ TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int heig
     }
     sq_pushroottable(vm); sq_pushstring(vm, "RandomI", -1); sq_newclosure(vm, randomInteger, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "print", -1); sq_newclosure(vm, printValue, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "SystemCall", -1); sq_newclosure(vm, systemCall, 0); sq_newslot(vm, -3, SQFalse);
+    sq_pushstring(vm, "RebootRequest", -1); sq_newclosure(vm, rebootRequest, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "format", -1); sq_newclosure(vm, formatString, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "time", -1); sq_newclosure(vm, systemTime, 0); sq_newslot(vm, -3, SQFalse);
     sq_pushstring(vm, "date", -1); sq_newclosure(vm, systemDate, 0); sq_newslot(vm, -3, SQFalse);
@@ -1065,21 +1329,50 @@ void tn_session_key(TNSession *session, int key, int down) {
     auto &state=session->context.keys[key];
     if(down) {if(state==0||state==3) {state=1; session->context.keyDownAt[key]=std::chrono::steady_clock::now();}} else {if(state==1)state=4;else if(state==2)state=3;}
 }
+void tn_session_wheel(TNSession *session, int notches) {
+    auto &pending=session->context.wheelPending;
+    pending=std::max(-8,std::min(8,pending+notches));
+}
 void tn_session_mouse(TNSession *session, double x, double y) {
     if (!std::isfinite(x) || !std::isfinite(y)) return;
     session->context.mouseX = x; session->context.mouseY = y;
 }
-CGImageRef tn_session_render(TNSession *session, int width, int height, char *error, size_t capacity) {
-    try {
-        auto sprites = tn_render_sprites(session->vm, width, height);
-        auto image = tn_render_texts(session->vm, sprites, width, height);
-        CGImageRelease(sprites);
-        return image;
-    }
-    catch (const std::exception &e) { if(capacity) {strncpy(error,e.what(),capacity-1);error[capacity-1]=0;} return nullptr; }
+CGImageRef tn_session_render(TNSession *session,int width,int height,char *error,size_t capacity){
+    CGImageRef sprites=nullptr,textImage=nullptr;
+    try {sprites=tn_render_sprites(session->vm,width,height);textImage=tn_render_texts(session->vm,sprites,width,height);auto image=tn_apply_scene_effects(session->vm,textImage);CGImageRelease(textImage);CGImageRelease(sprites);return image;}
+    catch(const std::exception &e){if(sprites)CGImageRelease(sprites);if(textImage)CGImageRelease(textImage);if(capacity){strncpy(error,e.what(),capacity-1);error[capacity-1]=0;}return nullptr;}
 }
+
 const char *tn_session_window_title(TNSession *session) { return session->context.windowTitle.c_str(); }
 const char *tn_session_save_error(TNSession *session) { return session->context.saveError.c_str(); }
+unsigned tn_session_display_config(TNSession *session, int *fullScreen, int *fixedAspect, int *width, int *height) {
+    const auto &context = session->context;
+    *fullScreen = context.displayFullScreen; *width = context.displayWidth; *height = context.displayHeight;
+    // Mware keeps the aspect ratio until a script or stored setting says otherwise.
+    *fixedAspect = (context.displaySeeded || context.displayRevision) ? context.displayFixedAspect : 1;
+    return context.displayRevision;
+}
+void tn_session_set_display_config(TNSession *session, int fullScreen, int fixedAspect, int width, int height) {
+    auto &context = session->context;
+    context.displayFullScreen = fullScreen != 0; context.displayFixedAspect = fixedAspect != 0;
+    context.displayWidth = width > 0 && height > 0 ? width : 0; context.displayHeight = width > 0 && height > 0 ? height : 0;
+    context.displaySeeded = true;
+    for (void *pointer : context.apps) {
+        auto &config = static_cast<AppState *>(pointer)->config;
+        config.fullScreen = context.displayFullScreen; config.fixedAspect = context.displayFixedAspect;
+        config.screenW = context.displayWidth; config.screenH = context.displayHeight;
+    }
+}
+int tn_session_exit_requested(TNSession *session) { return session->context.exitRequested ? 1 : 0; }
+int tn_session_reboot_requested(TNSession *session) { return session->context.rebootRequested ? 1 : 0; }
+int tn_session_take_cursor_warp(TNSession *session, double *x, double *y) {
+    if (!session->context.cursorWarp) return 0;
+    session->context.cursorWarp = false; *x = session->context.cursorWarpX; *y = session->context.cursorWarpY; return 1;
+}
+const char *tn_session_take_open_url(TNSession *session) {
+    session->context.takenURL.swap(session->context.openURL); session->context.openURL.clear();
+    return session->context.takenURL.c_str();
+}
 const char *tn_session_dump(TNSession *session) {
     auto &dump = session->context.dump;
     dump.clear();
@@ -1088,6 +1381,7 @@ const char *tn_session_dump(TNSession *session) {
     dump += head;
     tn_describe_sprites(session->vm, dump);
     tn_describe_texts(session->vm, dump);
+    tn_describe_sounds(session->vm, dump);
     dump += "stack:\n";
     SQStackInfos info;
     char frame[256];
@@ -1099,6 +1393,7 @@ const char *tn_session_dump(TNSession *session) {
     }
     return dump.c_str();
 }
+void tn_session_set_movie_root(TNSession *session, const char *path) { session->context.movieRoot = path; }
 void tn_session_set_save_root(TNSession *session, const char *path) {
     session->context.saveRoot = path;
 }
@@ -1109,9 +1404,12 @@ int tn_session_step(TNSession *session, char *error, size_t capacity) {
     if (session->context.modalDepth > 0) return 2;
     HSQUIRRELVM vm = session->vm;
     session->context.message.clear();
+    { auto &c=session->context; c.wheel=c.wheelPending>0?1:c.wheelPending<0?-1:0; c.wheelPending-=c.wheel; }
+    tn_gamepad_update();
     tn_advance_sprites(vm,session->context.frameSpeed/60);
     tn_advance_sounds(vm,session->context.frameSpeed/60);
     tn_advance_texts(vm,session->context.frameSpeed/60);
+    tn_advance_cameras(vm,session->context.frameSpeed/60);
     tn_advance_volumes(vm,session->context.frameSpeed/60);
     SQRESULT result;
     if (!session->started) {
@@ -1120,6 +1418,7 @@ int tn_session_step(TNSession *session, char *error, size_t capacity) {
     } else { result = sq_wakeupvm(vm, SQFalse, SQFalse, SQTrue, SQFalse); }
     for(auto &key:session->context.keys) { if(key==1)key=2; else if(key==3)key=0; else if(key==4)key=3; }
     if (SQ_FAILED(result)) { session->failed = true; sessionError(session, error, capacity); return 1; }
+    if (session->context.exitRequested || session->context.rebootRequested) { session->finished = true; return 0; }
     if (sq_getvmstate(vm) == SQ_VMSTATE_SUSPENDED) return 2;
     session->finished = true;
     return 0;
@@ -1148,3 +1447,61 @@ int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int he
     tn_session_close(session);
     return result;
 }
+
+void tn_advance_cameras(HSQUIRRELVM vm,double seconds) {
+    auto &context=*static_cast<Context *>(sq_getforeignptr(vm));context.sceneEffects.advance(seconds*1000*context.sceneEffectTimeScale);
+    for(auto p:context.cameras){auto &c=*static_cast<CameraState *>(p);double ms=seconds*1000*c.timeScale;c.motion.advance(ms);c.rotation.advance(ms);c.pathClock.advance(ms);c.shakePower.advance(ms);
+        for(int i=0;i<3;++i){c.pos[i]=c.motion.value[i];c.rot[i]=c.rotation.value[i];}
+        if(!c.timelineActive&&!c.path.empty()&&c.pathClock.duration>0){auto points=c.path;double t=c.pathClock.value[0];for(size_t n=points.size();n>1;--n)for(size_t j=0;j<n-1;++j)for(int i=0;i<3;++i)points[j][i]+=(points[j+1][i]-points[j][i])*t;for(int i=0;i<3;++i)c.pos[i]=points[0][i];}
+        if(c.timelineActive&&!c.timeline.empty()){
+            double total=0;for(auto &frame:c.timeline)total+=frame.time;double at=c.pathClock.value[0]*total;
+            auto previous=c.timeline.front();for(auto &frame:c.timeline){if(at<=frame.time){double t=frame.time>0?at/frame.time:1;double curved=t*t*(3-2*t);t+=(curved-t)*frame.curve;for(int i=0;i<3;++i){c.pos[i]=previous.pos[i]+(frame.pos[i]-previous.pos[i])*t;c.rot[i]=previous.rot[i]+(frame.rot[i]-previous.rot[i])*t;}c.fov=previous.fov+(frame.fov-previous.fov)*t;break;}at-=frame.time;previous=frame;}
+        }
+
+    }
+}
+bool tn_camera_project(HSQUIRRELVM vm,const std::string &name,double x,double y,double z,TNVertex &vertex,double depth,double referenceFov) {
+    auto &context=*static_cast<Context *>(sq_getforeignptr(vm));CameraState *camera=nullptr;
+    for(auto p:context.cameras){auto c=static_cast<CameraState *>(p);if(c->name==name){camera=c;break;}}
+    if(!camera)return false;auto &c=*camera;
+    // Mware sprite coordinates are pixels on a plane centred on the screen; camera coordinates are left-handed.
+    V3 world{x-context.width/2.0,context.height/2.0-y,z+depth},eye{c.pos[0],c.pos[1],c.pos[2]},target{c.look[0],c.look[1],c.look[2]},up{c.up[0],c.up[1],c.up[2]};
+    if(c.shakePower.active()){auto q=c.shakePower.value;eye.x+=tn_shake_axis(c.shakePower.elapsed,c.shakePeriod,q[0],c.randomShake,c.shakeInterpolation,c.shakeBeatTempo,0,17);eye.y+=tn_shake_axis(c.shakePower.elapsed,c.shakePeriod,q[1],c.randomShake,c.shakeInterpolation,c.shakeBeatTempo,1,17);eye.z+=tn_shake_axis(c.shakePower.elapsed,c.shakePeriod,q[2],c.randomShake,c.shakeInterpolation,c.shakeBeatTempo,2,17);}
+    auto subtract=[](V3 a,V3 b){return V3{a.x-b.x,a.y-b.y,a.z-b.z};};auto dot=[](V3 a,V3 b){return a.x*b.x+a.y*b.y+a.z*b.z;};auto cross=[](V3 a,V3 b){return V3{a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};};
+    auto norm=[&](V3 a){double n=std::sqrt(dot(a,a));return n>1e-8?V3{a.x/n,a.y/n,a.z/n}:V3{0,0,1};};
+    V3 forward=c.fixedLook?norm(subtract(target,eye)):V3{0,0,1};auto q=quatEuler({c.rot[0],c.rot[1],c.rot[2]});forward=quatRotate(q,forward);up=quatRotate(q,up);
+    auto right=norm(cross(up,forward));up=norm(cross(forward,right));auto delta=subtract(world,eye);double vx=dot(delta,right),vy=dot(delta,up),vz=dot(delta,forward);
+
+    double aspect=c.aspect>0?c.aspect:double(context.width)/context.height;
+    if(c.ortho){vertex.x=context.width*(.5+vx/c.orthoWidth);vertex.y=context.height*(.5-vy/c.orthoHeight);vertex.w=1;vertex.clip=vz/c.nearClip;return true;}
+    double fov=c.fov;if(referenceFov>0&&referenceFov<180)fov=referenceFov;double scale=context.height/(2*std::tan(fov*M_PI/360));
+    double w=vz/c.nearClip;vertex.x=context.width/2.0*w+vx*scale/c.nearClip*(double(context.width)/context.height/aspect);vertex.y=context.height/2.0*w-vy*scale/c.nearClip;vertex.w=w;vertex.clip=w;return true;
+}
+void tn_set_scene_effect(HSQUIRRELVM vm,double x,double y,double start,double end,double ms,int tempo) {
+    auto &fx=static_cast<Context *>(sq_getforeignptr(vm))->sceneEffects;fx.radialCenter={{x,y}};auto &t=fx.tracks[TNEffects::radial];t.value={{start,0,0}};t.set({{end,0,0}},ms,tempo);
+}
+CGImageRef tn_apply_scene_effects(HSQUIRRELVM vm,CGImageRef image) {auto &context=*static_cast<Context *>(sq_getforeignptr(vm));return context.sceneEffectsEnabled?tn_effect_image(image,context.sceneEffects):CGImageRetain(image);}
+
+bool tn_camera_visual_state(HSQUIRRELVM vm,SQInteger index,TNVisualState &a){
+    SQUserPointer p=nullptr;if(SQ_FAILED(sq_getinstanceup(vm,index,&p,&cameraTag))||!p)return false;auto &c=*static_cast<CameraState *>(p);a.native();
+    a.fields(c.name,c.pos,c.look,c.up,c.rot,c.fov,c.aspect,c.nearClip,c.farClip,c.orthoWidth,c.orthoHeight,c.timeScale,c.fixedLook,c.ortho,c.scene,c.motion,c.rotation,c.path,c.pathClock,c.shakePower,c.shakePeriod,c.randomShake,c.timelineActive);
+    if(a.revision>=2)a.fields(c.shakeInterpolation,c.shakeBeatTempo);
+    uint32_t n=uint32_t(c.timeline.size());a.field(n);if(n>1024)throw std::runtime_error("Camera timeline state limit exceeded");if(a.loading)c.timeline.resize(n);for(auto &f:c.timeline)a.fields(f.pos,f.rot,f.fov,f.time,f.curve);
+    if(c.fov<=0||c.fov>=180||c.nearClip<=0||c.farClip<=c.nearClip||c.orthoWidth<=0||c.orthoHeight<=0||c.timeScale<0)throw std::runtime_error("Invalid camera visual state");return true;
+}
+void tn_scene_visual_state(HSQUIRRELVM vm,TNVisualState &a){a.native();auto &context=*static_cast<Context *>(sq_getforeignptr(vm));a.fields(context.sceneEffects,context.sceneEffectsEnabled,context.sceneEffectTimeScale);}
+
+SQInteger tn_scene_effect_method(HSQUIRRELVM vm){
+    try {const char *operation=nullptr;if(SQ_FAILED(sq_getstring(vm,2,&operation)))throw std::runtime_error("Invalid scene effect operation");auto &context=*static_cast<Context *>(sq_getforeignptr(vm));auto &track=context.sceneEffects.tracks[TNEffects::radial];std::string op(operation);
+        if(op=="get"&&sq_gettop(vm)==2){sq_pushinteger(vm,SQInteger(track.elapsed));return 1;}
+        if(op=="set"&&sq_gettop(vm)==7){auto x=camNumber(vm,3),y=camNumber(vm,4),power=camNumber(vm,5),ms=camNumber(vm,6),tempo=sq_gettype(vm,7)==OT_NULL?0:camNumber(vm,7);if(ms<0||ms>86400000||tempo<0||tempo>60||tempo!=floor(tempo))throw std::runtime_error("Invalid scene effect timing");context.sceneEffects.radialCenter={{x,y}};track.set({{power,0,0}},ms,int(tempo));return 0;}
+        if(sq_gettop(vm)==3){auto n=camNumber(vm,3);if(op=="timer"&&n>=0&&n<=86400000){track.seek(n);return 0;}if(op=="scale"&&n>=0){context.sceneEffectTimeScale=n;return 0;}if(op=="enable"&&(n==0||n==1)){context.sceneEffectsEnabled=n!=0;return 0;}}
+        throw std::runtime_error("Invalid scene effect arguments");
+    }catch(const std::exception &e){return sq_throwerror(vm,e.what());}
+}
+
+double tn_camera_far(HSQUIRRELVM vm,const std::string &name){auto &context=*static_cast<Context *>(sq_getforeignptr(vm));for(auto p:context.cameras){auto &c=*static_cast<CameraState *>(p);if(c.name==name)return c.farClip/c.nearClip;}return 1e30;}
+
+bool &tn_visual_file_callbacks(HSQUIRRELVM vm){return static_cast<Context *>(sq_getforeignptr(vm))->visualFileCallbacks;}
+
+std::string tn_scene_camera(HSQUIRRELVM vm){for(auto p:static_cast<Context *>(sq_getforeignptr(vm))->cameras){auto &c=*static_cast<CameraState *>(p);if(c.scene)return c.name;}return {}; }

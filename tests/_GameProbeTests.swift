@@ -26,7 +26,9 @@ final class GameProbeTests: XCTestCase {
         XCTAssertEqual(try ScriptSession(script: NutScript(Data(reader.utf8)), saveRoot: save).step(), .finished)
     }
     func testProbe() throws {
+        // Needs the user's own game installation next to Package.swift; skipped in clean clones and CI.
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: root.appendingPathComponent("script.npk").path), "Game files not present")
         let game = try GameFiles(root: root, allowTransformedWebP: true)
         let save = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: save, withIntermediateDirectories: true)
@@ -40,6 +42,8 @@ final class GameProbeTests: XCTestCase {
         print("Game probe save error: \(session.saveError)")
         print(session.dump.prefix(300))
         let probe = #"local c = CCommandClass(); c.CreateFile("::SAVEFILE::", GetSavePathRoot() + "/probe.npf", FILE_OPEN_MODE_WRITE, true); SerializeRootTable("::SAVEFILE::", CCommand.InstanceRecreateSaveCallback, CCommand.InstanceResetSaveCallback);"#
-        print("Game probe eval: \(session.evalProbe(probe))")
+        let result = session.evalProbe(probe)
+        XCTAssertEqual(result, "ok")
+        print("Game probe eval: \(result)")
     }
 }

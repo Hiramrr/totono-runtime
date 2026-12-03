@@ -9,14 +9,18 @@ install -m 755 "$bin/Totono" "$app/Contents/MacOS/Totono"
 cp "$root/third_party/squirrel2/COPYRIGHT" "$app/Contents/Resources/Licenses/Squirrel.txt"
 cp "$root/third_party/licenses/Zstandard.txt" "$app/Contents/Resources/Licenses/Zstandard.txt"
 cp "$root/third_party/licenses/MwareStuff.txt" "$app/Contents/Resources/Licenses/MwareStuff.txt"
-iconset=$(mktemp -d)/AppIcon.iconset
-mkdir -p "$iconset"
-for size in 16 32 128 256 512; do
-  sips -s format png -z $size $size "$root/tools/icon/AppIcon.jpg" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-  sips -s format png -z $((size * 2)) $((size * 2)) "$root/tools/icon/AppIcon.jpg" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
-rm -rf "$(dirname "$iconset")"
+# The icon is game art, so it is not versioned. Without tools/icon/AppIcon.jpg the app uses the default icon.
+icon="$root/tools/icon/AppIcon.jpg"
+if [ -f "$icon" ]; then
+  iconset=$(mktemp -d)/AppIcon.iconset
+  mkdir -p "$iconset"
+  for size in 16 32 128 256 512; do
+    sips -s format png -z $size $size "$icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -s format png -z $((size * 2)) $((size * 2)) "$icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+  rm -rf "$(dirname "$iconset")"
+fi
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

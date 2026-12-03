@@ -1,5 +1,7 @@
 # Cobertura de opcodes
 
+> **Nota (octubre de 2026):** este inventario es de la primera etapa del port. El opcode `0x3D` ya está implementado como `MWARE_TOSTRING` y la tabla de APIs de la capa Mware quedó atrás: el estado vigente de cada clase está en la sección «Estado» del [README](../README.md).
+
 Inventario estructural de la instalación local. Incluye el NUT fuente compilado con Squirrel 2.2.5. Conteos de instrucciones, no de ejecuciones.
 
 | Opcode VM | Apariciones | Implementación |
@@ -60,7 +62,7 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `TAILCALL` | 834 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
 | `THROW` | 12 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
 | `TYPEOF` | 78 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
-| `UNKNOWN_0x3D` | 17082 | No. Extensión Mware pendiente. |
+| `UNKNOWN_0x3D` | 17082 | Sí: `MWARE_TOSTRING`, extensión de Mware. |
 | `VARGC` | 63 | VM Squirrel 2.2.5. Equivalencia completa pendiente. |
 
 ## APIs de la capa Mware
@@ -71,15 +73,15 @@ Inventario estructural de la instalación local. Incluye el NUT fuente compilado
 | `GetScreenWidth` | Lee SCREEN_WIDTH de setting.ini. |
 | `GetScreenHeight` | Lee SCREEN_HEIGHT de setting.ini. |
 | `SQApp` | Fuentes Core Text, reloj, título, entrada básica, audio por tipo y grupo, `RandomI` y limpieza de caché compatible. Otros métodos pendientes. |
-| `SQScene` | Estado de habilitación y tres escalas temporales. Sin renderizado. |
+| `SQScene` | Habilitación, escalas temporales y desenfoque radial sobre la imagen final. |
 | `SQAction1D` | Acciones de duración cero y tempo cero. Las acciones temporizadas fallan explícitamente. |
 | `IncludeFile` | Una ruta verificada, ejecución en tabla raíz. |
 | `SQApp.defineSoundGroup` | Registro acotado de nombres por instancia, sin duplicados. Sin reproducción ni volumen. |
 | `SQProcess` | Nombre, setLock y setDisused con flags enteros 0/1. El gestor del juego controla los subhilos. |
 | `SQFile` | Lectura plana confinada, enteros/floats de 32 bits, seek y tamaño. Pendientes escritura, cadenas y formato codificado. |
 | `SQSound` | AVAudioPlayer, carga verificada, controles básicos y bucles por temporizador. Pendientes mezcla por grupos, fades y bucles precisos. |
-| `SQSprite` | Render básico con imagen o color, prioridad, escala y fade lineal. Faltan transiciones, rotación, gradientes y varios efectos. |
-| `SQText` | Core Text básico, campo, posición, color, prioridad y fade. La escritura progresiva y ruby están pendientes. |
+| `SQSprite` | Imágenes, tintes, degradados, transformaciones, transiciones, filtros, deformación por malla, textura repetida, fragmentación y cámara. Ver [efectos visuales](VISUAL_EFFECTS.md). |
+| `SQText` | Core Text, escritura progresiva, cursiva, ruby, colores por carácter, sombras, transformaciones, máscaras, transiciones y filtros. |
 | `SQApp.getMilliTime` | Milisegundos monotónicos desde la creación de la instancia. |
 | `SQApp.getProductName`, `setWindowTitle` | Nombre de la edición local y título por sesión, aplicado por AppKit después de cada paso. |
 | `GetSavePathRoot` | Ruta propia configurable en ScriptSession. No implica soporte de lectura ni escritura de partidas. |

@@ -1,5 +1,7 @@
 # Snapshot de guardado Mware (`frames.npf`)
 
+> **Nota (octubre de 2026):** el port ya guarda y carga partidas con un formato propio (`TNF3`, con lectura de `TNF2`, en `GraphSnapshot.cpp`). Este documento describe el formato de las partidas de **Windows**, que el port solo inspecciona; los apartados «pendiente» y «abierto» se refieren a importar esas partidas, no al guardado del port.
+
 Estado verificado contra partidas reales de Windows (`0001`, `0070`,
 slots de ~3.5/2.3 MiB en disco, 16/10 MiB decodificados). Todo lo marcado
 ✓ está fijado por `SaveTests.testWindowsSnapshotStructure` (inventario

@@ -11,7 +11,7 @@ func cli(_ args: [String]) throws -> Bool {
     let args = args.filter { $0 != "--allow-transformed-webp" }
     guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
     if command == "--help" {
-        print("Totono native research runtime\ninspect GAME [--json]\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--dump-scene GAME STEPS\n--game GAME [--debug]\nNo arguments: use the app's parent folder, or show the folder picker if the NPK files are elsewhere. This build is not yet playable."); return true
+        print("Totono native research runtime\ninspect GAME [--json]\nmovies GAME\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--dump-scene GAME STEPS\n--game GAME [--debug]\nNo arguments: use the app's parent folder, or show the folder picker if the NPK files are elsewhere. This build is not yet playable."); return true
     }
     guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
     let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true), allowTransformedWebP: allowTransformedWebP)
@@ -101,6 +101,15 @@ func cli(_ args: [String]) throws -> Bool {
         let path = args.count > 2 ? args[2] : "media/script/main.nut"
         let script = try NutScript(game.read(path)); try script.probe(execute: command == "--boot", files: command == "--boot" ? game : nil)
         print("Squirrel 2.2.5 ARM64: \(command == "--boot" ? "executed" : "loaded") \(path)")
+    case "movies":
+        // Converts the WMV movies for AVFoundation ahead of time; the app does the same in the background.
+        guard MovieCache.converter != nil else { throw PortError("ffmpeg not found. Install it with: brew install ffmpeg") }
+        for resource in MovieCache.movies(in: game) {
+            let cached = MovieCache.isReady(resource)
+            try MovieCache.prepare(resource, files: game)
+            print("\(resource): \(cached ? "already converted" : "converted")")
+        }
+        print("Movies in \(MovieCache.defaultRoot.path)")
     case "constants":
         var seen = Set<String>()
         for path in game.files.keys.sorted() where path.hasSuffix(".nut") {

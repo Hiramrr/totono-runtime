@@ -19,9 +19,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let transformed = NSButton(checkboxWithTitle: "Usar WebP locales con hashes distintos", target: nil, action: nil)
     // ponytail: the local install ships transformed WebP graphics, so the app enables them unless the user turned them off.
     static let transformedKey = "allowTransformedWebP"
+    // Window settings from the game's configuration screen, kept across launches like Mware's user settings.
+    static let fullScreenKey = "displayFullScreen", fixedAspectKey = "displayFixedAspect", widthKey = "displayWidth", heightKey = "displayHeight"
+    var display = ScriptSession.DisplayConfig()
+    var displayRevision: UInt32 = 0
+    var pendingWindowSize = false
+    var fittedSize: (Int32, Int32)?
     init(arguments: [String]) { self.arguments = arguments }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UserDefaults.standard.register(defaults: [Self.transformedKey: true])
+        UserDefaults.standard.register(defaults: [Self.transformedKey: true, Self.fixedAspectKey: true])
         buildMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 576), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "YOU and ME and HER"
@@ -32,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let content = NSView(); window.contentView = content
         picture.onKey = { [weak self] code, down in self?.session?.key(code, down: down) }
         picture.onMove = { [weak self] x, y in self?.session?.mouseMove(x: x, y: y) }
+        picture.onWheel = { [weak self] notches in self?.session?.wheel(notches) }
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.setAccessibilityLabel("Pantalla del juego")
         picture.wantsLayer = true; picture.layer?.backgroundColor = NSColor.black.cgColor
@@ -153,6 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if !files.transformedResources.isEmpty { resourceWarning = "WebP local decodificado. Su hash no coincide con el original.\n"; status.string += "\n" + resourceWarning }
             if !failed.isEmpty { resourceWarning = "Recurso rechazado: \(failed[0]). Usa verify para revisar su integridad.\n"; status.string += "\n" + resourceWarning }
             fitWindow(to: try files.screenSize())
+            prepareMovies(files)
             startRunning()
         } catch { game = nil; picture.image = nil; status.string = String(describing: error); showDebug() }
     }
@@ -161,7 +169,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let available = window.contentRect(forFrameRect: screen.visibleFrame).size
         let scale = min(1, available.width / CGFloat(size.0), available.height / CGFloat(size.1))
         window.setContentSize(NSSize(width: CGFloat(size.0) * scale, height: CGFloat(size.1) * scale + (debugPanel.isHidden ? 0 : debugPanel.fittingSize.height)))
-        window.center()
+        window.center(); fittedSize = size
+    }
+    /// The script placed the pointer (the final choice does); only a focused window may move the real one.
+    func moveCursor(toGame point: (x: Double, y: Double)) {
+        guard window.isKeyWindow, let inView = picture.viewPoint(forGame: point), let main = NSScreen.screens.first else { return }
+        let onScreen = window.convertPoint(toScreen: picture.convert(inView, to: nil))
+        CGWarpMouseCursorPosition(CGPoint(x: onScreen.x, y: main.frame.maxY - onScreen.y))
+    }
+    /// Movies are converted once. The small boot logos finish before the first frame; the long ones
+    /// (opening, endings) convert in the background and simply have no picture if a scene reaches them first.
+    func prepareMovies(_ files: GameFiles) {
+        let pending = MovieCache.movies(in: files).filter { !MovieCache.isReady($0) }
+        guard !pending.isEmpty else { return }
+        guard MovieCache.converter != nil else {
+            resourceWarning += "Los videos se omiten: instala ffmpeg (brew install ffmpeg) para convertirlos.\n"
+            return
+        }
+        let small = pending.filter { (files.files[$0]?.1.size ?? .max) < 4 * 1024 * 1024 }
+        for resource in small { try? MovieCache.prepare(resource, files: files) }
+        let large = pending.filter { !small.contains($0) }
+        let root = files.root, transformed = files.allowTransformedWebP
+        DispatchQueue.global(qos: .utility).async {
+            // A separate reader: the archive handles on the main thread are not shared across threads.
+            guard let copy = try? GameFiles(root: root, allowTransformedWebP: transformed) else { return }
+            for resource in large { try? MovieCache.prepare(resource, files: copy) }
+        }
+    }
+    func storeDisplay() {
+        let defaults = UserDefaults.standard
+        defaults.set(display.fullScreen, forKey: Self.fullScreenKey); defaults.set(display.fixedAspect, forKey: Self.fixedAspectKey)
+        defaults.set(Int(display.width), forKey: Self.widthKey); defaults.set(Int(display.height), forKey: Self.heightKey)
+    }
+    func applyDisplay() {
+        let isFull = window.styleMask.contains(.fullScreen)
+        // ponytail: like Windows, the aspect choice only matters when the game fills the whole display.
+        picture.stretch = display.fullScreen && !display.fixedAspect
+        if display.fullScreen != isFull { pendingWindowSize = true; window.toggleFullScreen(nil); return }
+        if isFull { pendingWindowSize = true; return }
+        guard let size = display.width > 0 && display.height > 0 ? (display.width, display.height) : try? game?.screenSize() else { return }
+        // Only a new size moves the window; the other settings leave it where the player put it.
+        if pendingWindowSize || fittedSize == nil || fittedSize! != size { fitWindow(to: size) }
+        pendingWindowSize = false
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) { syncFullScreen(true) }
+    func windowDidExitFullScreen(_ notification: Notification) { syncFullScreen(false) }
+    /// Full screen can also change from the Ver menu or the green button; the configuration screen reads it back.
+    func syncFullScreen(_ full: Bool) {
+        if display.fullScreen != full { display.fullScreen = full; storeDisplay(); session?.setDisplayConfig(display) }
+        picture.stretch = full && !display.fixedAspect
+        if !full && pendingWindowSize { applyDisplay() }
     }
     @objc func reloadGraphics() {
         UserDefaults.standard.set(transformed.state == .on, forKey: Self.transformedKey)
@@ -172,7 +229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         stopRunning()
         session = nil; stepCount = 0; resume.isEnabled = false
         do {
-            session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
+            let session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
+            self.session = session
+            let defaults = UserDefaults.standard
+            display = .init(fullScreen: defaults.bool(forKey: Self.fullScreenKey), fixedAspect: defaults.bool(forKey: Self.fixedAspectKey), width: Int32(clamping: defaults.integer(forKey: Self.widthKey)), height: Int32(clamping: defaults.integer(forKey: Self.heightKey)))
+            session.setDisplayConfig(display); displayRevision = session.displayConfig.revision
+            applyDisplay()
             resumeBoot()
         }
         catch { status.string = resourceWarning + String(describing: error); showDebug(); if arguments.contains("--debug") { FileHandle.standardError.write(Data("\(error)\n".utf8)) } }
@@ -197,6 +259,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lastFrameTime = now
             stepCount += 1
             let state = try session.step(elapsed: elapsed)
+            let applied = session.displayConfig
+            if applied.revision != displayRevision {
+                displayRevision = applied.revision; display = applied.config
+                storeDisplay(); applyDisplay()
+            }
+            if let url = session.takeOpenURL() { NSWorkspace.shared.open(url) }
+            if let warp = session.takeCursorWarp() { moveCursor(toGame: warp) }
+            // The game closes itself from the title's exit button and at scripted points of the story.
+            if state == .finished && session.exitRequested { NSApp.terminate(nil); return }
+            // ... or restarts itself: a fresh session on the same saves.
+            if state == .finished && session.rebootRequested { DispatchQueue.main.async { [weak self] in self?.restart() }; return }
             if state == .finished { stopRunning() }
             resume.isEnabled = state == .suspended
             status.string = resourceWarning + "Paso \(stepCount), \(session.spriteCount) sprites.\n" + (state == .suspended ? (frameTimer == nil ? "Script suspendido. Reanuda un paso o pulsa Ejecutar." : "Ejecutando scripts. Clic o Enter para avanzar cuando el juego lo permita.") : "Script terminado. La compatibilidad del juego sigue en desarrollo.")
@@ -245,16 +318,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 final class GameImageView: NSImageView {
     var onKey: ((Int32, Bool) -> Void)?
     var onMove: ((Double, Double) -> Void)?
+    var onWheel: ((Int32) -> Void)?
+    private var wheelTravel: CGFloat = 0
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    var stretch = false { didSet { imageScaling = stretch ? .scaleAxesIndependently : .scaleProportionallyUpOrDown } }
     private func gamePoint(_ event: NSEvent) -> (Double, Double)? {
         guard let img = image, img.size.width > 0, img.size.height > 0, bounds.width > 0, bounds.height > 0 else { return nil }
         let p = convert(event.locationInWindow, from: nil)
         let iw = img.size.width, ih = img.size.height
+        if stretch { return (Double(p.x * iw / bounds.width), Double(p.y * ih / bounds.height)) }
         let s = min(bounds.width / iw, bounds.height / ih)
         guard s > 0 else { return nil }
         let ox = (bounds.width - iw * s) / 2, oy = (bounds.height - ih * s) / 2
         return (Double((p.x - ox) / s), Double((p.y - oy) / s))
+    }
+    func viewPoint(forGame point: (x: Double, y: Double)) -> NSPoint? {
+        guard let img = image, img.size.width > 0, img.size.height > 0, bounds.width > 0, bounds.height > 0 else { return nil }
+        let iw = img.size.width, ih = img.size.height
+        if stretch { return NSPoint(x: CGFloat(point.x) * bounds.width / iw, y: CGFloat(point.y) * bounds.height / ih) }
+        let s = min(bounds.width / iw, bounds.height / ih)
+        return NSPoint(x: (bounds.width - iw * s) / 2 + CGFloat(point.x) * s, y: (bounds.height - ih * s) / 2 + CGFloat(point.y) * s)
     }
     private func reportMove(_ event: NSEvent) { if let pt = gamePoint(event) { onMove?(pt.0, pt.1) } }
     override func updateTrackingAreas() {
@@ -269,6 +353,14 @@ final class GameImageView: NSImageView {
     override func rightMouseDown(with event: NSEvent) { window?.makeFirstResponder(self); reportMove(event); onKey?(252, true) }
     override func rightMouseUp(with event: NSEvent) { reportMove(event); onKey?(252, false) }
     override func mouseUp(with event: NSEvent) { reportMove(event); onKey?(251, false) }
+    override func scrollWheel(with event: NSEvent) {
+        // A wheel click is one notch. A trackpad sends a stream of small moves (and momentum): 40 points make a notch.
+        if !event.hasPreciseScrollingDeltas { if event.scrollingDeltaY != 0 { onWheel?(event.scrollingDeltaY > 0 ? 1 : -1) }; return }
+        if event.phase == .began { wheelTravel = 0 }
+        wheelTravel += event.scrollingDeltaY
+        let notches = (wheelTravel / 40).rounded(.towardZero)
+        if notches != 0 { wheelTravel -= notches * 40; onWheel?(Int32(notches)) }
+    }
     private func gameKey(_ event: NSEvent) -> Int32? {
         // ponytail: game expects DirectInput scan codes (ESC=1, RETURN=28, SPACE=57...), not ASCII.
         let special: [UInt16: Int32] = [36: 28, 48: 15, 49: 57, 51: 14, 53: 1, 123: 203, 124: 205, 125: 208, 126: 200, 122: 59, 120: 60, 99: 61, 118: 62, 96: 63, 97: 64, 98: 65, 100: 66, 101: 67, 109: 68, 103: 87, 111: 88]

@@ -113,9 +113,19 @@ void makeDirectory(const std::string &root, const std::string &path) {
     if (root.empty() || root[0] != '/' || path.size() > 4096 ||
         (path != root && path.compare(0, root.size() + 1, root + "/") != 0))
         throw std::runtime_error("Directory path must be inside the configured save root");
-    Descriptor directory {::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (directory.value < 0) throw std::runtime_error("Cannot open filesystem root");
-    size_t start = 1;
+    // Start from the deepest existing folder of the root: the iOS sandbox refuses to open the directories
+    // above the app's container, so walking down from "/" fails there.
+    Descriptor directory {-1};
+    size_t start = root.size() + 1;
+    for (size_t cut = root.size(); cut != std::string::npos && cut > 0; cut = root.rfind('/', cut - 1)) {
+        directory.value = ::open(root.substr(0, cut).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (directory.value >= 0) { start = cut + 1; break; }
+    }
+    if (directory.value < 0) {
+        directory.value = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (directory.value < 0) throw std::runtime_error("Cannot open filesystem root");
+        start = 1;
+    }
     while (start <= root.size()) {
         size_t end = root.find('/', start);
         auto part = root.substr(start, end == std::string::npos ? end : end - start);

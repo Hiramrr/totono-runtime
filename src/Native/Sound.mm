@@ -7,6 +7,33 @@
 #include <map>
 #include <set>
 #include <algorithm>
+#include <cstdio>
+#include <TargetConditionals.h>
+
+#if TARGET_OS_IPHONE
+// Logged once: the iOS host shows the warning so a silent game is not mistaken for a crash.
+static void tn_note_undecodable_audio(const char *why) {
+    static bool noted = false;
+    if (noted) return;
+    noted = true;
+    std::fprintf(stderr, "Totono: Ogg Vorbis audio not decodable on this system (%s); sounds stay silent.\n", why);
+}
+// Length of an Ogg Vorbis stream from its pages alone: the last page's granule position counts samples,
+// and the identification header holds the sample rate.
+static double oggSeconds(const std::vector<uint8_t> &b) {
+    if (b.size() < 64) return 0;
+    uint32_t rate = 0;
+    for (size_t i = 0; i + 16 < b.size() && i < 4096; ++i)
+        if (b[i] == 1 && memcmp(&b[i + 1], "vorbis", 6) == 0) { memcpy(&rate, &b[i + 12], 4); break; }
+    if (rate == 0) return 0;
+    for (size_t i = b.size() - 27; i > 0; --i)
+        if (memcmp(&b[i], "OggS", 4) == 0) {
+            int64_t granule = 0; memcpy(&granule, &b[i + 6], 8);
+            return granule > 0 ? double(granule) / rate : 0;
+        }
+    return 0;
+}
+#endif
 
 std::vector<uint8_t> tn_load_resource(HSQUIRRELVM vm, const char *path);
 std::vector<void *> &tn_sounds(HSQUIRRELVM vm);
@@ -49,6 +76,14 @@ struct SoundAction {
 };
 struct Sound {
     AVAudioPlayer *player = nil;
+    std::string name;
+    // Ogg streams stay compressed until they first play: the scripts preload every music track at boot,
+    // and decoding all of them up front cost about 1 GB and several seconds.
+    NSData *encoded = nil;
+    // An iOS build whose system cannot decode Ogg Vorbis keeps the sound silent instead of stopping the story.
+    bool undecodable = false;
+    double duration = 0, startAt = 0;
+    NSInteger playerLoops = 0;
     std::vector<void *> *registry = nullptr;
     std::map<std::string,double> *groupVolumes = nullptr;
     std::set<std::string> groups;
@@ -95,7 +130,7 @@ Sound &sound(HSQUIRRELVM vm) {
     if (SQ_FAILED(sq_getinstanceup(vm, 1, &p, &soundTag)) || !p) throw std::runtime_error("Invalid SQSound instance");
     return *static_cast<Sound *>(p);
 }
-AVAudioPlayer *player(HSQUIRRELVM vm) { auto p = sound(vm).player; if (!p) throw std::runtime_error("SQSound is not loaded"); return p; }
+Sound &loaded(HSQUIRRELVM vm) { auto &s = sound(vm); if (!s.player && !s.encoded) throw std::runtime_error("SQSound is not loaded"); return s; }
 void args(HSQUIRRELVM vm, int n) { if (sq_gettop(vm) != n + 1) throw std::runtime_error("Wrong SQSound argument count"); }
 const char *text(HSQUIRRELVM vm, int n) {
     const char *p = nullptr;
@@ -125,22 +160,21 @@ SQInteger construct(HSQUIRRELVM vm) {
     if (SQ_FAILED(sq_getinstanceup(vm, 1, &p, &soundTag)) || p) throw std::runtime_error("SQSound already initialized");
     auto &registry=tn_sounds(vm);
     if(registry.size()>=512)throw std::runtime_error("Sound instance limit reached");
-    auto s=new Sound;s->registry=&registry;s->groupVolumes=&tn_group_volumes(vm);s->typeVolumes=&tn_type_volumes(vm);registry.push_back(s);
+    auto s=new Sound;s->name=name;s->registry=&registry;s->groupVolumes=&tn_group_volumes(vm);s->typeVolumes=&tn_type_volumes(vm);registry.push_back(s);
     sq_setinstanceup(vm, 1, s); sq_setreleasehook(vm, 1, release); return 0;
 }
-SQInteger load(HSQUIRRELVM vm) {
-    args(vm, 1); auto &s = sound(vm); auto bytes = tn_load_resource(vm, text(vm, 2));
-    @autoreleasepool {
-        NSError *error = nil;
-        NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-        // ponytail: AVAudioPlayer parses Ogg headers but play returns NO; decode via AVAudioFile to PCM-backed WAV once at load.
-        if (bytes.size() >= 4 && bytes[0] == 'O' && bytes[1] == 'g' && bytes[2] == 'g' && bytes[3] == 'S') {
+// AVAudioPlayer parses Ogg headers but cannot play them, so an Ogg stream is decoded through AVAudioFile into a PCM WAV.
+// With headerOnly the stream is only opened and measured.
+NSData *decodeOgg(NSData *data, bool headerOnly, double &seconds) {
+    NSError *error = nil;
             NSString *tmp = [[NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]] stringByAppendingPathExtension:@"ogg"];
             if (![data writeToFile:tmp atomically:YES]) throw std::runtime_error("Cannot stage Ogg for decode");
             @try {
                 AVAudioFile *file = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:tmp] error:&error];
                 if (!file) throw std::runtime_error(error ? [[error localizedDescription] UTF8String] : "Ogg open failed");
                 if (file.length <= 0 || file.length > 64 * 1024 * 1024) throw std::runtime_error("Ogg frame count out of range");
+                seconds = file.length / file.fileFormat.sampleRate;
+                if (headerOnly) return nil;
                 AVAudioFormat *pcm = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:file.fileFormat.sampleRate channels:file.fileFormat.channelCount interleaved:NO];
                 if (!pcm) throw std::runtime_error("Cannot describe PCM output");
                 AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:pcm frameCapacity:(AVAudioFrameCount)file.length];
@@ -176,39 +210,77 @@ SQInteger load(HSQUIRRELVM vm) {
                 } @finally {
                     free(out);
                 }
-                data = wav;
+                return wav;
             } @finally {
                 [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
             }
-            error = nil;
-        }
-        AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:data error:&error];
+}
+// Builds the player on first use and applies everything the scripts configured while the stream was still compressed.
+AVAudioPlayer *ensurePlayer(Sound &s) {
+    if (s.player) return s.player;
+    if (!s.encoded) throw std::runtime_error("SQSound is not loaded");
+    @autoreleasepool {
+        NSError *error = nil; double seconds = 0;
+        AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithData:decodeOgg(s.encoded, false, seconds) error:&error];
         if (!p) throw std::runtime_error(error ? [[error localizedDescription] UTF8String] : "Audio decoding failed");
-        p.enableRate = YES; p.rate = clampRate(s.frequency.value);
-        [s.player stop]; s.player = p; s.paused = false; [s.loopTimer invalidate]; s.loopTimer = nil; s.loopStart = 0; s.loopEnd = 0; s.loopCount = 1; s.repeats = 0; s.applyVolume(); s.player.pan = s.pan.value;
+        p.enableRate = YES; p.rate = clampRate(s.frequency.value); p.numberOfLoops = s.playerLoops;
+        s.player = p; s.applyVolume(); p.pan = s.pan.value; p.currentTime = s.startAt;
+    }
+    return s.player;
+}
+// A stopped music track gives its decoded PCM back; it is decoded again the next time it plays.
+void halt(Sound &s) {
+    [s.player stop]; s.player.currentTime = 0; s.startAt = 0; s.paused = false;
+    [s.loopTimer invalidate]; s.loopTimer = nil;
+    if (s.encoded && s.duration > 20) s.player = nil;
+}
+SQInteger load(HSQUIRRELVM vm) {
+    args(vm, 1); auto &s = sound(vm); auto bytes = tn_load_resource(vm, text(vm, 2));
+    @autoreleasepool {
+        NSError *error = nil;
+        NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+        AVAudioPlayer *p = nil; double seconds = 0;
+        bool undecodable = false;
+        if (bytes.size() >= 4 && bytes[0] == 'O' && bytes[1] == 'g' && bytes[2] == 'g' && bytes[3] == 'S') {
+#if TARGET_OS_IPHONE
+            try { decodeOgg(data, true, seconds); }
+            catch (const std::runtime_error &e) { undecodable = true; seconds = oggSeconds(bytes); tn_note_undecodable_audio(e.what()); }
+#else
+            decodeOgg(data, true, seconds);
+#endif
+        }
+        else {
+            p = [[AVAudioPlayer alloc] initWithData:data error:&error];
+            if (!p) throw std::runtime_error(error ? [[error localizedDescription] UTF8String] : "Audio decoding failed");
+            p.enableRate = YES; p.rate = clampRate(s.frequency.value); seconds = p.duration; data = nil;
+        }
+        [s.player stop]; s.player = p; s.encoded = data; s.undecodable = undecodable; s.duration = seconds; s.startAt = 0; s.playerLoops = 0;
+        s.paused = false; [s.loopTimer invalidate]; s.loopTimer = nil; s.loopStart = 0; s.loopEnd = 0; s.loopCount = 1; s.repeats = 0; s.applyVolume(); s.player.pan = s.pan.value;
     }
     sq_pushinteger(vm, 0); return 1;
 }
 SQInteger play(HSQUIRRELVM vm) {
-    args(vm, 0); auto &s = sound(vm); auto p = player(vm);
+    args(vm, 0); auto &s = loaded(vm);
     if (!s.paused) s.repeats = s.loopCount < 0 ? -1 : std::max(0, s.loopCount - 1);
-    if (![p play]) throw std::runtime_error("Audio playback failed");
+    // TOTONO_SILENT keeps diagnostic and test runs off the speakers: sounds load and validate but never start, so waits on them end at once.
+    static const bool silent = getenv("TOTONO_SILENT") != nullptr;
+    if (!silent && !s.undecodable && ![ensurePlayer(s) play]) throw std::runtime_error("Audio playback failed");
     s.paused = false; s.startLoopTimer(); return 0;
 }
-SQInteger stop(HSQUIRRELVM vm) { args(vm, 0); auto p = player(vm); [p stop]; p.currentTime = 0; sound(vm).paused = false; [sound(vm).loopTimer invalidate]; sound(vm).loopTimer = nil; return 0; }
-SQInteger pause(HSQUIRRELVM vm) { args(vm, 0); auto p = player(vm); if (p.playing) { [p pause]; sound(vm).paused = true; } return 0; }
+SQInteger stop(HSQUIRRELVM vm) { args(vm, 0); halt(loaded(vm)); return 0; }
+SQInteger pause(HSQUIRRELVM vm) { args(vm, 0); auto &s = loaded(vm); if (s.player.playing) { [s.player pause]; s.paused = true; } return 0; }
 SQInteger resume(HSQUIRRELVM vm) { args(vm, 0); if (sound(vm).paused) return play(vm); return 0; }
 SQInteger playing(HSQUIRRELVM vm) { args(vm, 0); sq_pushbool(vm, sound(vm).player.playing); return 1; }
 SQInteger paused(HSQUIRRELVM vm) { args(vm, 0); sq_pushbool(vm, sound(vm).paused); return 1; }
 SQInteger loop(HSQUIRRELVM vm) {
     args(vm, 3); auto count = number(vm, 2), start = number(vm, 3), end = number(vm, 4);
-    auto p = player(vm); auto &s = sound(vm);
+    auto &s = loaded(vm);
     if (count != floor(count) || count < -1 || count > 100000 || start < 0 || end < 0 ||
-        ((start != 0 || end != 0) && (end <= start || end > p.duration * 1000))) throw std::runtime_error("Invalid sound loop range or count");
+        ((start != 0 || end != 0) && (end <= start || end > s.duration * 1000))) throw std::runtime_error("Invalid sound loop range or count");
     s.loopStart = start / 1000; s.loopEnd = end / 1000; s.loopCount = count;
     s.repeats = count < 0 ? -1 : std::max(0, int(count) - 1);
-    p.numberOfLoops = end == 0 ? s.repeats : 0;
-    if (p.playing) s.startLoopTimer(); return 0;
+    s.playerLoops = end == 0 ? s.repeats : 0; s.player.numberOfLoops = s.playerLoops;
+    if (s.player.playing) s.startLoopTimer(); return 0;
 }
 SQInteger volume(HSQUIRRELVM vm) {
     args(vm, 3); auto value = number(vm, 2), duration = optNumber(vm, 3, 0), tempo = optNumber(vm, 4, 0);
@@ -242,8 +314,10 @@ SQInteger frequency(HSQUIRRELVM vm) {
     args(vm, 3); auto value = number(vm, 2), duration = optNumber(vm, 3, 0), tempo = optNumber(vm, 4, 0);
     auto &s = sound(vm);
     if (value == 0) value = 1;
-    if (!std::isfinite(value) || value < 0.01 || value > 8.0 || duration < 0 || duration > 86400000 || tempo != std::floor(tempo) || tempo < 0 || tempo > 60)
-        throw std::runtime_error("Sound frequency outside 0.01...8.0 or invalid duration");
+    if (!std::isfinite(value) || value < 0 || duration < 0 || duration > 86400000 || tempo != std::floor(tempo) || tempo < 0 || tempo > 60)
+        throw std::runtime_error("Negative sound frequency or invalid duration");
+    // The scripts slide pitch far outside what a player can do (e352x); keep the value they set and clamp only the playback rate.
+    value = std::min(std::max(value, 0.001), 1000.0);
     s.frequency.set(value, duration, tempo);
     if (s.player) { s.player.enableRate = YES; s.player.rate = clampRate(s.frequency.value); }
     return 0;
@@ -253,9 +327,10 @@ SQInteger seek(HSQUIRRELVM vm) {
     args(vm, 1);
     SQInteger value;
     if (sq_gettype(vm, 2) != OT_INTEGER || SQ_FAILED(sq_getinteger(vm, 2, &value))) throw std::runtime_error("Sound seek expects one integer position");
-    auto p = player(vm);
+    auto &s = loaded(vm);
     // Restoring a save replays the stored position, which can be negative (unset) or past the end; clamp to the stream.
-    p.currentTime = std::max(0.0, std::min<double>(value / 1000.0, p.duration));
+    s.startAt = std::max(0.0, std::min<double>(value / 1000.0, s.duration));
+    s.player.currentTime = s.startAt;
     return 0;
 }
 SQInteger setEcho(HSQUIRRELVM vm) {
@@ -310,8 +385,8 @@ SQInteger addGroup(HSQUIRRELVM vm) {
 }
 SQInteger getPan(HSQUIRRELVM vm) { args(vm, 0); sq_pushfloat(vm, sound(vm).pan.value); return 1; }
 template<int mode> SQInteger time(HSQUIRRELVM vm) {
-    args(vm, 0); auto p = player(vm);
-    sq_pushinteger(vm, (mode == 0 ? p.currentTime : mode == 1 ? p.duration - p.currentTime : p.duration) * 1000); return 1;
+    args(vm, 0); auto &s = loaded(vm); double at = s.player ? s.player.currentTime : s.startAt;
+    sq_pushinteger(vm, (mode == 0 ? at : mode == 1 ? s.duration - at : s.duration) * 1000); return 1;
 }
 template<SQFUNCTION function> SQInteger checked(HSQUIRRELVM vm) {
     try { return function(vm); } catch (const std::exception &error) { return sq_throwerror(vm, error.what()); }
@@ -325,6 +400,15 @@ void tn_update_sound_type(HSQUIRRELVM vm, int type, double volume) {
     tn_type_volumes(vm)[type]=volume;
     for(auto pointer:tn_sounds(vm))static_cast<Sound *>(pointer)->applyVolume();
 }
+void tn_describe_sounds(HSQUIRRELVM vm, std::string &out) {
+    char line[256]; int index = 0;
+    for (auto pointer : tn_sounds(vm)) {
+        auto &s = *static_cast<Sound *>(pointer);
+        snprintf(line, sizeof(line), "sound %d [%s] type=%d decoded=%d playing=%d seconds=%.1f volume=%.2f\n", index++, s.name.c_str(), s.type,
+            s.player ? 1 : 0, s.player.playing ? 1 : 0, s.duration, s.volume.value);
+        out += line;
+    }
+}
 void tn_advance_sounds(HSQUIRRELVM vm, double seconds) {
     for (auto pointer : tn_sounds(vm)) {
         auto &s = *static_cast<Sound *>(pointer);
@@ -333,8 +417,7 @@ void tn_advance_sounds(HSQUIRRELVM vm, double seconds) {
         if (s.volume.advance(milliseconds)) {
             s.applyVolume();
             if (s.volume.target == 0 && s.volume.elapsed >= s.volume.duration) {
-                [s.player stop]; s.player.currentTime = 0; s.paused = false;
-                [s.loopTimer invalidate]; s.loopTimer = nil;
+                halt(s);
             }
         }
         if (s.pan.advance(milliseconds)) s.player.pan = s.pan.value;

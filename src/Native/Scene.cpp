@@ -1,8 +1,10 @@
 #include <squirrel.h>
+SQInteger tn_scene_effect_method(HSQUIRRELVM vm);
 
 // Compatibility code written from calls in the local scripts, not original source.
 // Only immediate actions are supported until a frame scheduler drives timers.
 SQRESULT tn_register_scene(HSQUIRRELVM vm) {
+    sq_pushroottable(vm);sq_pushstring(vm,"_totonoSceneEffect",-1);sq_newclosure(vm,tn_scene_effect_method,0);sq_newslot(vm,-3,SQFalse);sq_pop(vm,1);
     const char source[] = R"SQ(
 function _totonoFiniteNumber(value) {
     local kind = typeof value;
@@ -39,9 +41,15 @@ class SQScene {
         if (name != "Scene") throw "SQScene expects the observed Scene name";
         _timers = {};
     }
+    function setRadialBlur(x, y, power, time = 0, tempo = 0) {
+        _totonoSceneEffect("set", x, y, power, time, tempo);
+    }
+    function getRadialBlurPowerTimer() { return _totonoSceneEffect("get"); }
+    function setRadialBlurPowerTimer(value) { _totonoSceneEffect("timer", value); }
     function setEnable(value) {
         if (typeof value != "integer" || (value != 0 && value != 1)) throw "SQScene.setEnable expects 0 or 1";
         _enabled = value != 0;
+        _totonoSceneEffect("enable", value);
     }
     function setTimeScale(value) {
         value = _totonoFiniteNumber(value);
@@ -52,6 +60,7 @@ class SQScene {
         value = _totonoFiniteNumber(value);
         if (value < 0) throw "Negative effect time scale is unsupported";
         _effectTimeScale = value;
+        _totonoSceneEffect("scale", value);
     }
     function setLightTimeScale(value) {
         value = _totonoFiniteNumber(value);
@@ -66,7 +75,7 @@ function _sceneTimerSetter(key) {
     return function(value) : (key) { _timers[key] <- _totonoFiniteNumber(value); };
 }
 foreach (name in ["RotateLight", "MoveLightLookAt", "LightColor", "FogNear", "FogFar", "FogColor",
-                "RadialBlurPower", "SoftFocusBlurPower", "SoftFocusBlendPower", "ToneMappingBias",
+                "SoftFocusBlurPower", "SoftFocusBlendPower", "ToneMappingBias",
                 "ToneMappingDarkClamp", "ToneMappingLightClamp", "DOFMiddle", "DOFFar",
                 "HDRBrightPassLowLimit", "HDRBrightPower", "HDRBloom"]) {
     SQScene["get" + name + "Timer"] <- _sceneTimerGetter(name);

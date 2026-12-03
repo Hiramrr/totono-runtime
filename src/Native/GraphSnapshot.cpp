@@ -1,3 +1,4 @@
+#include "VisualState.h"
 #include <map>
 #include <set>
 #include <cassert>
@@ -766,7 +767,28 @@ static SQObjectPtr recreateNative(SQVM *vm, const std::string &name) {
     return value;
 }
 
+void tn_rename_sprite(HSQUIRRELVM vm, SQInteger index, const char *name);
+void tn_rename_text(HSQUIRRELVM vm, SQInteger index, const char *name);
+
+struct VisualCallbackScope {
+    bool &enabled,previous;
+    explicit VisualCallbackScope(HSQUIRRELVM vm):enabled(tn_visual_file_callbacks(vm)),previous(enabled){enabled=true;}
+    ~VisualCallbackScope(){enabled=previous;}
+};
+static std::vector<uint8_t> visualSave(HSQUIRRELVM vm,const SQObjectPtr &instance){
+    auto top=sq_gettop(vm);sq_pushobject(vm,instance);TNVisualState a;uint8_t kind=0;a.field(kind);
+    try {if(tn_sprite_visual_state(vm,-1,a))kind=1;else if(tn_text_visual_state(vm,-1,a))kind=2;else if(tn_camera_visual_state(vm,-1,a))kind=3;else a.bytes.clear();sq_settop(vm,top);}
+    catch(...){sq_settop(vm,top);throw;}if(!a.bytes.empty())a.bytes[0]=kind;return a.bytes;
+}
+static void visualLoad(HSQUIRRELVM vm,const SQObjectPtr *instance,std::vector<uint8_t> data){
+    TNVisualState a(std::move(data));uint8_t kind=0;a.field(kind);auto top=sq_gettop(vm);if(instance)sq_pushobject(vm,*instance);
+    try {bool matched=kind==1&&instance?tn_sprite_visual_state(vm,-1,a):kind==2&&instance?tn_text_visual_state(vm,-1,a):kind==3&&instance?tn_camera_visual_state(vm,-1,a):false;
+        if(kind==4&&!instance){tn_scene_visual_state(vm,a);matched=true;}if(!matched)throw std::runtime_error("Visual state type mismatch");a.finish();sq_settop(vm,top);}
+    catch(...){sq_settop(vm,top);throw;}
+}
+
 int tn_graph_save_file(HSQUIRRELVM handle) {
+    VisualCallbackScope callbacks(handle);
     auto *vm = static_cast<SQVM *>(handle);
     const SQChar *name = nullptr;
     if (SQ_FAILED(sq_getstring(vm, 2, &name)) || sq_gettype(vm, 3) != OT_CLOSURE || sq_gettype(vm, 4) != OT_CLOSURE)
@@ -774,7 +796,10 @@ int tn_graph_save_file(HSQUIRRELVM handle) {
     std::vector<std::pair<uint32_t, SQObjectPtr>> instances;
     auto root = snapshotRoot(vm);
     auto graph = tn_graph_write(root, &instances, _table(vm->_roottable));
-    std::vector<uint8_t> header {'T', 'N', 'F', '2'};
+    std::vector<uint8_t> header {'T', 'N', 'F', '3'};
+    std::vector<std::pair<uint32_t,std::vector<uint8_t>>> visuals;size_t visualSize=0;
+    for(size_t i=0;i<instances.size();++i){auto payload=visualSave(vm,instances[i].second);visualSize+=payload.size();if(visualSize>limit)throw std::runtime_error("Visual snapshot size limit exceeded");if(!payload.empty())visuals.push_back({uint32_t(i),std::move(payload)});}
+    TNVisualState scene;uint8_t sceneKind=4;scene.field(sceneKind);tn_scene_visual_state(vm,scene);visuals.push_back({UINT32_MAX,std::move(scene.bytes)});
     putWord(header, uint32_t(graph.size())); putWord(header, uint32_t(instances.size()));
     std::vector<uint8_t> names;
     std::vector<std::string> nativeNames;
@@ -790,6 +815,8 @@ int tn_graph_save_file(HSQUIRRELVM handle) {
     tn_snapshot_file_write(vm, name, graph.data(), graph.size());
     for (size_t i = 0; i < instances.size(); ++i) if (nativeNames[i].empty()) invokeSaveCallback(vm, 3, instances[i].second);
     for (size_t i = 0; i < instances.size(); ++i) if (nativeNames[i].empty()) invokeSaveCallback(vm, 4, instances[i].second);
+    std::vector<uint8_t> visualHeader;putWord(visualHeader,uint32_t(visuals.size()));tn_snapshot_file_write(vm,name,visualHeader.data(),visualHeader.size());
+    for(auto &v:visuals){visualHeader.clear();putWord(visualHeader,v.first);putWord(visualHeader,uint32_t(v.second.size()));tn_snapshot_file_write(vm,name,visualHeader.data(),visualHeader.size());tn_snapshot_file_write(vm,name,v.second.data(),v.second.size());}
     return 0;
 }
 
@@ -798,13 +825,15 @@ static std::string safeRemaining(SQVM *vm, const char *name) {
 }
 
 int tn_graph_load_file(HSQUIRRELVM handle) {
+    VisualCallbackScope callbacks(handle);
     auto *vm = static_cast<SQVM *>(handle);
     const SQChar *name = nullptr;
     if (SQ_FAILED(sq_getstring(vm, 2, &name)) || sq_gettype(vm, 3) != OT_CLOSURE ||
         sq_gettype(vm, 4) != OT_CLOSURE || sq_gettype(vm, 5) != OT_CLOSURE)
         throw std::runtime_error("Invalid snapshot load arguments");
     auto header = tn_snapshot_file_read(vm, name, 16);
-    if (memcmp(header.data(), "TNF2", 4)) throw std::runtime_error("Unsupported snapshot format");
+    bool visuals=memcmp(header.data(),"TNF3",4)==0;
+    if (!visuals && memcmp(header.data(), "TNF2", 4)) throw std::runtime_error("Unsupported snapshot format");
     auto graphSize = getWord(header, 4), count = getWord(header, 8), namesSize = getWord(header, 12);
     if (graphSize > limit || count > maxNodes || namesSize > count * 257ull ||
         uint64_t(count) * 4 + namesSize + graphSize > tn_snapshot_file_remaining(vm, name))
@@ -850,6 +879,24 @@ int tn_graph_load_file(HSQUIRRELVM handle) {
     for (size_t i = 0; i < instances.size(); ++i) if (nativeNames[i].empty()) {
         try { invokeLoadCallback(vm, 4, &instances[i].second); }
         catch (const std::exception &e) { throw std::runtime_error(std::string(e.what()) + " [reset " + std::to_string(i) + " remaining " + safeRemaining(vm, name) + "]"); }
+    }
+    // Natives are recreated under placeholder names before the graph exists. Links, surfaces and masks look
+    // sprites up by name, so give each one back the name its script wrapper carries.
+    for (size_t i = 0; i < instances.size(); ++i) if (nativeNames[i].empty()) {
+        auto top = sq_gettop(vm);
+        sq_pushobject(vm, instances[i].second);
+        const SQChar *wrapperName = nullptr;
+        sq_pushstring(vm, "m_Name", -1);
+        if (SQ_SUCCEEDED(sq_get(vm, -2)) && SQ_SUCCEEDED(sq_getstring(vm, -1, &wrapperName)) && *wrapperName) {
+            for (const char *field : {"m_Sprite", "m_Text"}) {
+                sq_pushstring(vm, field, -1);
+                if (SQ_SUCCEEDED(sq_get(vm, top + 1))) { tn_rename_sprite(vm, -1, wrapperName); tn_rename_text(vm, -1, wrapperName); sq_pop(vm, 1); }
+            }
+        }
+        sq_settop(vm, top);
+    }
+    if(visuals){auto entries=getWord(tn_snapshot_file_read(vm,name,4),0);if(entries>count+1)throw std::runtime_error("Invalid visual state count");std::set<uint32_t> seen;size_t total=0;
+        for(uint32_t i=0;i<entries;++i){auto h=tn_snapshot_file_read(vm,name,8);auto index=getWord(h,0),size=getWord(h,4);total+=size;if((index>=count&&index!=UINT32_MAX)||!seen.insert(index).second||total>limit||size>tn_snapshot_file_remaining(vm,name))throw std::runtime_error("Invalid visual state entry");visualLoad(vm,index==UINT32_MAX?nullptr:&instances[index].second,tn_snapshot_file_read(vm,name,size));}
     }
     if (tn_snapshot_file_remaining(vm, name)) throw std::runtime_error("Trailing snapshot bytes");
     return 0;

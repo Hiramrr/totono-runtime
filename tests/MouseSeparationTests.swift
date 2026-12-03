@@ -25,4 +25,25 @@ final class MouseSeparationTests: XCTestCase {
         session.key(251, down: false)
         XCTAssertEqual(try session.step(), .finished)
     }
+    func testWheelShowsOneNotchPerFrame() throws {
+        let session = try ScriptSession(script: NutScript(Data("""
+        local app=SQApp("App");
+        if(app.getMouseWheelState()!=4) throw "static";
+        suspend();
+        if(app.getMouseWheelState()!=6) throw "up 1";
+        suspend();
+        if(app.getMouseWheelState()!=6) throw "up 2";
+        suspend();
+        if(app.getMouseWheelState()!=4) throw "spent";
+        suspend();
+        if(app.getMouseWheelState()!=5) throw "down";
+        """.utf8)))
+        XCTAssertEqual(try session.step(), .suspended)
+        session.wheel(2)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .suspended)
+        XCTAssertEqual(try session.step(), .suspended)
+        session.wheel(-1)
+        XCTAssertEqual(try session.step(), .finished)
+    }
 }

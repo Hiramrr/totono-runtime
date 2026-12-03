@@ -33,11 +33,28 @@ int tn_session_request_close(TNSession *session, char *error, size_t capacity);
 int tn_session_sprite_count(TNSession *session);
 void tn_session_key(TNSession *session, int key, int down);
 void tn_session_mouse(TNSession *session, double x, double y);
+// Positive notches turn the wheel up (away from the user); the script sees one notch per frame.
+void tn_session_wheel(TNSession *session, int notches);
 CGImageRef tn_session_render(TNSession *session, int width, int height, char *error, size_t capacity) CF_RETURNS_RETAINED;
 const char *tn_session_window_title(TNSession *session);
 const char *tn_session_save_error(TNSession *session);
+// Display settings published by SQApp.applySystemConfig; width and height are 0 until a window size is chosen.
+// The returned revision changes on every apply.
+unsigned tn_session_display_config(TNSession *session, int *full_screen, int *fixed_aspect, int *width, int *height);
+// Seeds or syncs the settings from the host (stored preferences, native full-screen toggle) without changing the revision.
+void tn_session_set_display_config(TNSession *session, int full_screen, int fixed_aspect, int width, int height);
+// The http(s) link requested by SystemCall since the previous call, or an empty string. Valid until the next call.
+const char *tn_session_take_open_url(TNSession *session);
+// 1 once a script called SQApp.exit; the session then reports finished and the host should quit.
+int tn_session_exit_requested(TNSession *session);
+// 1 once a script called RebootRequest; the host should open a fresh session on the same save folder.
+int tn_session_reboot_requested(TNSession *session);
+// 1 with game coordinates when a script moved the pointer (SQApp.setCursorPosition) since the previous call.
+int tn_session_take_cursor_warp(TNSession *session, double *x, double *y);
 const char *tn_session_dump(TNSession *session);
 void tn_session_set_save_root(TNSession *session, const char *path);
+// Folder holding converted movies named after the game resource (mv_op.mp4, mv_op.m4a). Empty disables movie playback.
+void tn_session_set_movie_root(TNSession *session, const char *path);
 void tn_session_close(TNSession *session);
 int tn_squirrel(const uint8_t *data, size_t size, int execute, int width, int height, TNLoadScript loader, void *context, char *error, size_t capacity);
 #ifdef __cplusplus

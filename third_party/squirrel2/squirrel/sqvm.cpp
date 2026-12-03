@@ -217,6 +217,12 @@ bool SQVM::ObjCmp(const SQObjectPtr &o1,const SQObjectPtr &o2,SQInteger &result)
 		}
 		else if(type(o1)==OT_NULL) {_RET_SUCCEED(-1);}
 		else if(type(o2)==OT_NULL) {_RET_SUCCEED(1);}
+		// Mware: the game's scripts order flags that start as `false` against counters (e2182a: `Clear.EmotionalMusic >= 3`),
+		// so a bool compares as 0 or 1 against a number instead of raising.
+		else if((type(o1)==OT_BOOL && sq_isnumeric(o2)) || (sq_isnumeric(o1) && type(o2)==OT_BOOL)) {
+			SQFloat a = type(o1)==OT_BOOL ? (_integer(o1)?1:0) : tofloat(o1), b = type(o2)==OT_BOOL ? (_integer(o2)?1:0) : tofloat(o2);
+			_RET_SUCCEED(a==b?0:(a<b?-1:1));
+		}
 		else { Raise_CompareError(o1,o2); return false; }
 		
 	}

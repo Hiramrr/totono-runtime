@@ -1,6 +1,11 @@
-# Totono para macOS ARM64
+# Totono Runtime: YOU and ME and HER nativo en Mac y iPad
 
-Runtime nativo para abrir una instalación local de **YOU and ME and HER** en un Mac con Apple Silicon. No usa Wine, Rosetta ni emuladores: reemplaza el motor de Windows (Mware) por uno escrito desde cero que lee los mismos paquetes `.npk` y ejecuta los mismos scripts.
+[![CI](https://github.com/Hiramrr/totono-runtime-macos/actions/workflows/ci.yml/badge.svg)](https://github.com/Hiramrr/totono-runtime-macos/actions/workflows/ci.yml)
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-blue.svg)](LICENSE)
+![macOS 26 · Apple Silicon](https://img.shields.io/badge/macOS_26-Apple_Silicon-black?logo=apple)
+![iPadOS 18+](https://img.shields.io/badge/iPadOS-18%2B-black?logo=apple)
+
+Motor reescrito desde cero para jugar **YOU and ME and HER** en un Mac con Apple Silicon o en un iPad, a partir de los archivos de tu copia de Windows. No usa Wine, Rosetta ni emuladores: sustituye el motor original (Mware) por uno nativo en Swift y C++ que lee los mismos paquetes `.npk` y ejecuta los mismos scripts.
 
 El port ejecuta la historia con imagen, texto, audio, videos, menús, configuración, guardado y carga. Un recorrido automático arranca el juego en cada uno de los 671 guiones de historia: 664 corren sin errores y los 7 restantes dependen de variables que fijan escenas anteriores, no de funciones del motor. Los efectos visuales usan el renderizador de macOS. Falta calibrar su fidelidad frente al motor de Windows. Ver [Estado](#estado) y [efectos visuales](docs/VISUAL_EFFECTS.md).
 
@@ -10,6 +15,19 @@ El port ejecuta la historia con imagen, texto, audio, videos, menús, configurac
 | Arranque completo de los scripts originales, con el parche en español y el lienzo de 1024×576 escalado a la ventana. | Fondo, caja de diálogo y texto con las fuentes del juego, dibujados con Core Graphics y Core Text. |
 
 <sub>Capturas del juego original. El arte pertenece a sus titulares de derechos y se muestra solo para documentar el funcionamiento del runtime.</sub>
+
+## Inicio rápido (Mac)
+
+Con Xcode o las Command Line Tools instaladas y los archivos del juego en alguna carpeta de tu Mac:
+
+```bash
+git clone https://github.com/Hiramrr/totono-runtime-macos.git
+cd totono-runtime-macos
+./tools/build-app.sh
+open "dist/YOU and ME and HER.app"
+```
+
+La primera vez, la app te pide la carpeta del juego (la que contiene `script.npk`). Después la recuerda. Si algo no sale así, sigue el [tutorial completo](#tutorial-mac).
 
 ## Aviso legal
 
@@ -22,16 +40,17 @@ Proyecto **no oficial**, hecho por aficionados y sin ánimo de lucro. No está a
 
 ## Contenido
 
+- [Inicio rápido (Mac)](#inicio-rápido-mac)
 - [Aviso legal](#aviso-legal)
-- [Tutorial: de cero a la primera escena](#tutorial-de-cero-a-la-primera-escena)
-- [iPad](#ipad)
+- [Tutorial: Mac](#tutorial-mac)
+- [Tutorial: iPad](#tutorial-ipad)
 - [Cómo funciona](#cómo-funciona)
 - [Herramienta de diagnóstico](#herramienta-de-diagnóstico)
 - [Estado](#estado)
 - [Estructura del código](#estructura-del-código)
 - [Contribuir](#contribuir)
 
-## Tutorial: de cero a la primera escena
+## Tutorial: Mac
 
 ### 1. Requisitos
 
@@ -39,33 +58,65 @@ Proyecto **no oficial**, hecho por aficionados y sin ánimo de lucro. No está a
 | --- | --- |
 | Mac con Apple Silicon (M1 o posterior) | El binario es ARM64 nativo. |
 | macOS 26 | Versión mínima declarada en `Package.swift`. |
-| Xcode o Command Line Tools con Swift 6 | Compilar el runtime y la VM. |
-| ffmpeg de Homebrew (opcional) | Convierte los videos WMV del juego la primera vez. Sin él, los videos se omiten. |
-| Tu instalación legítima del juego | El repositorio no incluye assets ni scripts. |
+| Xcode o Command Line Tools con Swift 6 | Compilar el runtime. Con `xcode-select --install` basta. |
+| [Homebrew](https://brew.sh) y `ffmpeg` (recomendado) | Convierte los videos WMV del juego la primera vez. Sin él, el juego funciona pero los videos se ven en negro. |
+| Tu copia legítima del juego para Windows | El repositorio no incluye nada del juego. |
 
 ```bash
 xcode-select --install
-```
-
-```bash
 brew install ffmpeg
 ```
 
-### 2. Colocar el código junto al juego
+### 2. Prepara los archivos del juego
 
-El runtime busca `script.npk` y `cg-001.npk` en la carpeta superior a `dist/`. La forma más sencilla es que el repositorio viva dentro de la carpeta del juego, al lado de los `.npk`:
+El runtime usa los archivos de la **versión de Windows** ya instalada, no el instalador. La forma más sencilla de conseguirlos es copiarlos desde un PC con Windows donde tengas el juego. En Steam: clic derecho en el juego → **Administrar** → **Ver archivos locales**. Copia la carpeta entera a tu Mac, por ejemplo a `~/Juegos/You and Me and Her`.
+
+La carpeta debe quedar así (el `.exe` y las `.dll` pueden estar, pero no se usan):
 
 ```text
 You and Me and Her/
-├─ script.npk, cg-001.npk, voice.npk, sound.npk, font.npk, system.npk, dx.npk
-├─ patch/_base.npk          ← parche en español (tiene prioridad sobre la base)
-├─ Package.swift, src/, tools/, tests/, docs/   ← este repositorio
-└─ dist/YOU and ME and HER.app                   ← se crea en el paso 4
+├─ script.npk      historia y lógica
+├─ cg-001.npk      imágenes
+├─ voice.npk       voces
+├─ sound.npk       música y efectos
+├─ font.npk        fuentes
+├─ system.npk      configuración
+├─ dx.npk          videos
+└─ patch/_base.npk parche en español (opcional; si está, tiene prioridad)
 ```
 
-El `.gitignore` funciona como lista de permitidos: nada del juego (`.npk`, `.exe`, `.dll`, imágenes, audio) entra en Git aunque compartan carpeta.
+### 3. Descarga y compila
 
-Para clonar directamente dentro de una instalación que ya existe:
+Clona el repositorio en cualquier carpeta (no hace falta que sea la del juego) y compila la app:
+
+```bash
+git clone https://github.com/Hiramrr/totono-runtime-macos.git
+cd totono-runtime-macos
+./tools/build-app.sh
+```
+
+`build-app.sh` compila en modo release para arm64, empaqueta `dist/YOU and ME and HER.app` con las licencias y la firma ad hoc. La primera compilación tarda unos minutos. Puedes arrastrar la app a **Aplicaciones** si quieres.
+
+Antes de compilar puedes ejecutar los tests, que no necesitan el juego:
+
+```bash
+TOTONO_SILENT=1 swift test
+```
+
+### 4. Primer arranque
+
+```bash
+open "dist/YOU and ME and HER.app"
+```
+
+1. La app pide la carpeta del juego: elige la que contiene `script.npk`. La recordará en los siguientes arranques. Para cambiarla, usa **Juego → Abrir carpeta del juego…** (⌘O).
+2. Si tienes `ffmpeg`, la app convierte los videos una sola vez. Los logos cortos del inicio se convierten antes del primer cuadro, así que **el primer arranque tarda unos segundos más**. Los videos largos (opening y finales) se convierten en segundo plano. Si llegas a uno antes de que termine, se verá en negro esa vez. Las copias quedan en `~/Library/Application Support/Totono/Movies`. Para convertirlos todos de antemano: `./totono-tool movies "/ruta/al/juego"`.
+3. El juego arranca en la pantalla de título. Las opciones de pantalla completa y tamaño de ventana del menú de configuración del juego funcionan y se recuerdan.
+
+<details>
+<summary>Alternativa: clonar dentro de la carpeta del juego</summary>
+
+Si el repositorio vive dentro de la carpeta del juego, la app de `dist/` la encuentra sola sin preguntar. El `.gitignore` funciona como lista de permitidos: nada del juego (`.npk`, `.exe`, `.dll`, imágenes, audio) entra en Git aunque comparta carpeta.
 
 ```bash
 cd "/ruta/a/You and Me and Her"
@@ -73,14 +124,62 @@ git init
 git remote add origin https://github.com/Hiramrr/totono-runtime-macos.git
 git fetch origin
 git checkout -t origin/master
+./tools/build-app.sh
 ```
 
-`git checkout` sólo escribe los archivos del repositorio; los del juego quedan ignorados. Si prefieres un clon aparte, compílalo donde quieras y abre la app con `--game "/ruta/al/juego"` o elige la carpeta con ⌘O.
+`git checkout` sólo escribe los archivos del repositorio; los del juego quedan ignorados.
 
-### 3. Comprobar que el juego se lee bien (opcional)
+</details>
+
+También puedes indicar la carpeta y abrir el panel de diagnóstico desde la terminal:
 
 ```bash
-./totono-tool inspect .
+"dist/YOU and ME and HER.app/Contents/MacOS/Totono" --game "/ruta/al/juego" --debug
+```
+
+### 5. Controles
+
+Ratón: clic izquierdo avanza y elige, clic derecho oculta la caja de texto o abre el menú, y la rueda abre el historial. La ventana puede tener cualquier tamaño: el ratón se traduce a las coordenadas de 1024×576 del juego. También funcionan los mandos compatibles con GameController.
+
+Atajos del propio juego:
+
+| Tecla | Acción |
+| --- | --- |
+| Enter o clic | Avanzar |
+| A | Modo automático |
+| Ctrl (mantener) | Saltar texto |
+| B | Historial |
+| Espacio | Ocultar la caja de texto |
+| S / L | Guardado rápido / carga rápida |
+| D | Partidas guardadas |
+| C | Ajustes |
+| M | Menú |
+| F1 | Abrir la carpeta de partidas |
+
+Atajos de la app (no llegan al juego):
+
+| Menú | Acción | Atajo |
+| --- | --- | --- |
+| Juego | Abrir carpeta del juego | ⌘O |
+| Juego | Reiniciar | ⌘R |
+| Juego | Pausar / Reanudar | ⌘P |
+| Juego | Usar WebP locales con hashes distintos | — |
+| Ver | Panel de diagnóstico | ⌘D |
+| Ver | Pantalla completa | ⌃⌘F |
+| Totono | Salir | ⌘Q |
+
+El panel de diagnóstico está oculto por defecto. Aparece con `--debug`, con ⌘D o cuando hay un error. Dentro, **Ejecutar** crea una sesión a 60 Hz, **Pausar** detiene el reloj y **Reanudar script** avanza un paso manual.
+
+### 6. Partidas
+
+Tus partidas se guardan en `~/Library/Application Support/Totono/Save` (F1 dentro del juego abre esa carpeta). Guardar y cargar restauran la escena completa. Las partidas son propias de este port (formato `TNF3`, con lectura de `TNF2`): no se intercambian con las de Windows. Cada partida recuerda la ruta de la carpeta del juego donde se creó, así que no muevas el juego de sitio una vez que empieces a jugar.
+
+### 7. Comprobar la instalación (opcional)
+
+Si algo no carga, revisa que el juego se lee bien:
+
+```bash
+./totono-tool inspect "/ruta/al/juego"
 ```
 
 La salida esperada con la edición estudiada:
@@ -95,75 +194,73 @@ Index and boot-resource checks: valid
 Playability: not yet implemented
 ```
 
-`Playability: not yet implemented` es un texto fijo de la herramienta: `inspect` solo revisa índices y recursos de arranque, no certifica el juego completo.
+`Playability: not yet implemented` es un texto fijo de la herramienta: `inspect` solo revisa índices y recursos de arranque, no certifica el juego completo. Sin el parche en español verás 7 paquetes y 0 sustituciones.
 
-### 4. Compilar y abrir la app
-
-```bash
-swift test
-```
-
-```bash
-./tools/build-app.sh
-```
-
-```bash
-open "dist/YOU and ME and HER.app"
-```
-
-`build-app.sh` compila en modo release para arm64, empaqueta el `.app` con su icono y licencias, y lo firma ad hoc. El icono sale de `tools/icon/AppIcon.jpg`, que es arte del juego y no está en el repositorio; si no existe, la app usa el icono genérico. Si la app está dentro de `dist/`, encuentra el juego sola y arranca sin preguntar. Si no lo encuentra, muestra un selector de carpeta.
-
-También puedes indicar otra instalación y abrir el panel de diagnóstico desde el principio:
-
-```bash
-"dist/YOU and ME and HER.app/Contents/MacOS/Totono" --game "/ruta/al/juego" --debug
-```
-
-### 5. Jugar con teclado, ratón o mando
-
-El juego recibe los códigos de tecla de DirectInput que esperaba en Windows. El ratón se convierte a coordenadas de 1024×576 aunque la ventana tenga otro tamaño. Los mandos compatibles con GameController también funcionan.
-
-Estos atajos son de la app y no llegan al juego:
-
-| Menú | Acción | Atajo |
-| --- | --- | --- |
-| Juego | Abrir carpeta del juego | ⌘O |
-| Juego | Reiniciar | ⌘R |
-| Juego | Pausar / Reanudar | ⌘P |
-| Juego | Usar WebP locales con hashes distintos | — |
-| Ver | Panel de diagnóstico | ⌘D |
-| Ver | Pantalla completa | ⌃⌘F |
-| Totono | Salir | ⌘Q |
-
-El panel de diagnóstico está oculto por defecto. Aparece con `--debug`, con ⌘D o cuando hay un error. Dentro, **Ejecutar** crea una sesión a 60 Hz, **Pausar** detiene el reloj y **Reanudar script** avanza un paso manual.
-
-### 6. Si algo falla
+### 8. Si algo falla
 
 | Síntoma | Causa y solución |
 | --- | --- |
+| Pide la carpeta del juego en cada arranque | La carpeta elegida no contiene `script.npk` y `cg-001.npk`, o se movió. Elige la carpeta correcta con ⌘O. |
+| Error al validar un recurso `media/dx/...` | Falta `dx.npk`. Cópialo junto a los demás `.npk`. |
 | `SHA-256 mismatch: media/cg/...png` con firma `RIFF...WEBP` | Tu `cg-001.npk` trae imágenes recomprimidas a WebP sin actualizar los hashes. Activa **Juego → Usar WebP locales con hashes distintos** (activado por defecto en la app) o pasa `--allow-transformed-webp` en consola. Ver [diagrama 03](#3-leer-un-recurso). |
-| macOS dice que no puede verificar la app | La firma es ad hoc y sin notarizar. Abre la app con clic derecho → Abrir la primera vez. |
-| Los videos no se ven (pantalla en negro que pasa sola) | Falta `ffmpeg` o la conversión aún no termina. Instala `brew install ffmpeg` y ejecuta `./totono-tool movies .`; las copias quedan en `~/Library/Application Support/Totono/Movies`. |
-| Pide la carpeta del juego al abrir | La app no está en `dist/` dentro de la instalación. Usa ⌘O o `--game`. |
-| El panel muestra un error de opcode o de clase nativa | Es una parte del motor aún sin implementar. El error indica script, línea y offset; ver [Herramienta de diagnóstico](#herramienta-de-diagnóstico). |
+| Los videos se ven en negro | Falta `ffmpeg` o la conversión aún no termina. Instala `brew install ffmpeg` y ejecuta `./totono-tool movies "/ruta/al/juego"`. |
+| macOS dice que no puede verificar la app | Solo pasa si copiaste la app compilada desde otro Mac: la firma es ad hoc y sin notarizar. Ábrela con clic derecho → **Abrir** la primera vez, o compílala tú. |
+| El panel muestra un error de opcode o de clase nativa | Es una parte del motor aún sin implementar. El error indica script, línea y offset; ver [Herramienta de diagnóstico](#herramienta-de-diagnóstico) y abre un issue sin copiar texto del juego. |
 
-Tus partidas se guardan en `~/Library/Application Support/Totono/Save` (F1 dentro del juego abre esa carpeta). Guardar y cargar restauran la escena completa. Las partidas son propias de este port (formato `TNF3`, con lectura de `TNF2`): no se intercambian con las de Windows, y una partida recuerda la ruta de la carpeta donde se creó, así que no la muevas a otra ubicación.
+## Tutorial: iPad
 
-## iPad
+El mismo motor corre en iPadOS 18 o posterior. La app se compila en el Mac y se instala en tu iPad con tu propia cuenta de Apple. Sirve una cuenta gratuita, pero entonces la firma caduca a los 7 días y hay que volver a instalarla (las partidas se conservan).
 
-El mismo motor corre en iPadOS 18 o posterior. La capa de plataforma está en `src/Platform/iOS/` y el proyecto de Xcode se genera con xcodegen (`brew install xcodegen`) a partir de `ios/project.yml`. El `.xcodeproj` y el catálogo de iconos son generados y Git los ignora.
+### 1. Requisitos
+
+- Todo lo del [tutorial de Mac](#tutorial-mac) y haber abierto el juego al menos una vez en el Mac con `ffmpeg`, para tener los videos convertidos.
+- **Xcode completo** (desde la App Store, no solo las Command Line Tools) con tu Apple ID añadido en **Xcode → Settings → Accounts**.
+- XcodeGen: `brew install xcodegen`.
+- Un iPad con iPadOS 18 o posterior y un cable.
+
+### 2. Prepara el iPad
+
+1. Conecta el iPad al Mac y acepta **Confiar en este ordenador**.
+2. Activa el modo desarrollador: **Ajustes → Privacidad y seguridad → Modo de desarrollador**. El iPad se reinicia.
+3. Busca el identificador del iPad:
 
 ```bash
-ios/build.sh
+xcrun devicectl list devices
 ```
+
+### 3. Busca tu Team ID
+
+Es un código de 10 caracteres. Con tu Apple ID ya añadido en Xcode, este comando lo muestra (es el valor `OU=`):
 
 ```bash
-TOTONO_TEAM=TU_EQUIPO ios/build.sh ID_DEL_IPAD
+security find-certificate -c "Apple Development" -p | openssl x509 -noout -subject
 ```
 
-`TOTONO_TEAM` es el identificador de tu equipo de desarrollo de Apple, y el ID del iPad aparece con `xcrun devicectl list devices`. Sin `TOTONO_TEAM`, el script solo compila para el simulador. Con una cuenta gratuita la firma caduca a los 7 días. El repositorio no guarda ningún equipo ni perfil de firma; el identificador de la app es `local.totono.runtime.ipad` y puedes cambiarlo en `ios/project.yml` si Xcode lo pide.
+Si no aparece ningún certificado, abre cualquier proyecto en Xcode, elige tu equipo en **Signing & Capabilities** para que lo cree y repite el comando.
 
-La carpeta del juego es la carpeta Documents de la app, que se ve en la app Archivos y en el Finder del Mac cuando el iPad está conectado. Debe contener los `.npk`, `patch/_base.npk` y, en `Movies/`, los videos que la app de Mac ya convirtió (`~/Library/Application Support/Totono/Movies`), porque iPadOS no puede ejecutar ffmpeg. `dx.npk` no hace falta en el iPad.
+### 4. Compila e instala
+
+```bash
+TOTONO_TEAM=TU_TEAM_ID ios/build.sh ID_DEL_IPAD
+```
+
+El script genera el proyecto de Xcode, compila en release, firma con tu equipo e instala la app en el iPad. El identificador de la app es `local.totono.runtime.ipad`. Si Xcode dice que ya está en uso, cámbialo en `ios/project.yml`.
+
+La primera vez, iPadOS no deja abrir la app hasta que confíes en ti mismo como desarrollador: **Ajustes → General → VPN y gestión de dispositivos →** tu Apple ID **→ Confiar**.
+
+### 5. Copia el juego al iPad
+
+La carpeta del juego en el iPad es la carpeta de la app, visible desde el Finder del Mac:
+
+1. Con el iPad conectado, abre el Finder, elige el iPad en la barra lateral y ve a la pestaña **Archivos**.
+2. Arrastra sobre **YOU and ME and HER** los `.npk` del juego y la carpeta `patch` si usas el parche. `dx.npk` no hace falta.
+3. Arrastra también la carpeta de videos convertidos, `~/Library/Application Support/Totono/Movies`, para que quede como `Movies/` dentro de la app. En el Finder, ⇧⌘G abre esa ruta. El iPad no puede ejecutar ffmpeg, así que los videos se convierten en el Mac.
+
+También puedes copiar los archivos con la app **Archivos** del iPad, en **En mi iPad → YOU and ME and HER**.
+
+Abre la app. Si no encuentra los archivos, muestra qué falta; toca la pantalla para que vuelva a buscarlos.
+
+### 6. Controles en el iPad
 
 | Gesto | Equivale a |
 | --- | --- |
@@ -173,7 +270,9 @@ La carpeta del juego es la carpeta Documents de la app, que se ve en la app Arch
 | Deslizar con dos dedos arriba o abajo | Rueda del ratón (historial de texto) |
 | Trackpad, ratón o teclado | Igual que en el Mac |
 
-Si el sistema no puede decodificar Ogg Vorbis (el simulador de iOS 18.3 no puede), la música y las voces quedan en silencio y el juego sigue.
+Una barra de botones ofrece los atajos del teclado: automático, saltar, historial, ocultar, guardado y carga rápidos, partidas, ajustes y menú. Si la imagen deja una franja negra debajo, la barra se coloca ahí con sus nombres. Si no, queda plegada en un botón en el borde derecho.
+
+Si el sistema no puede decodificar Ogg Vorbis (el simulador de iOS 18.3 no puede), la música y las voces quedan en silencio y el juego sigue. Para probar en el simulador, ejecuta `ios/build.sh` sin `TOTONO_TEAM`.
 
 ## Cómo funciona
 

@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     // ponytail: the local install ships transformed WebP graphics, so the app enables them unless the user turned them off.
     static let transformedKey = "allowTransformedWebP"
     // Window settings from the game's configuration screen, kept across launches like Mware's user settings.
+    /// The last game folder that loaded, so a build outside the game folder does not ask again on every launch.
+    static let gameFolderKey = "gameFolder"
     static let fullScreenKey = "displayFullScreen", fixedAspectKey = "displayFixedAspect", widthKey = "displayWidth", heightKey = "displayHeight"
     var display = ScriptSession.DisplayConfig()
     var displayRevision: UInt32 = 0
@@ -73,9 +75,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.makeFirstResponder(picture)
         if let i = arguments.firstIndex(of: "--game"), i + 1 < arguments.count { load(URL(fileURLWithPath: arguments[i + 1])) }
         else {
+            func isGame(_ url: URL) -> Bool {
+                FileManager.default.fileExists(atPath: url.appendingPathComponent("script.npk").path)
+                    && FileManager.default.fileExists(atPath: url.appendingPathComponent("cg-001.npk").path)
+            }
             let root = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-            if FileManager.default.fileExists(atPath: root.appendingPathComponent("script.npk").path),
-               FileManager.default.fileExists(atPath: root.appendingPathComponent("cg-001.npk").path) { load(root) }
+            let saved = UserDefaults.standard.string(forKey: Self.gameFolderKey).map { URL(fileURLWithPath: $0, isDirectory: true) }
+            if isGame(root) { load(root) }
+            else if let saved, isGame(saved) { load(saved) }
             else { selectGame() }
         }
     }
@@ -140,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         resourceWarning = ""; shownSaveError = ""
         do {
             let files = try GameFiles(root: url, allowTransformedWebP: transformed.state == .on); try files.validate(); game = files
+            UserDefaults.standard.set(url.path, forKey: Self.gameFolderKey)
             try NutScript(files.read("media/script/main.nut")).probe()
             // ponytail: two known preview candidates; a resource browser is unnecessary for the boot probe.
             let background = files.files.keys.sorted().first(where: { $0.hasPrefix("media/cg/bg/") && $0.hasSuffix(".png") })

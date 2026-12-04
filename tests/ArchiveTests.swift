@@ -165,10 +165,11 @@ final class ArchiveTests: XCTestCase {
     func testCLIWithoutFilterListsAndVerifiesAllResources() throws {
         let url = folder.appendingPathComponent("base.npk")
         try npkFixture([("a.txt", Data([1])), ("b.txt", Data([2]))], badHash: true).write(to: url)
-        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        // The product sits next to the test bundle, whatever --scratch-path or configuration built it.
+        let products = Bundle(for: ArchiveTests.self).bundleURL.deletingLastPathComponent()
         func run(_ command: String) throws -> (Int32, Data) {
             let process = Process(), output = Pipe()
-            process.executableURL = repo.appendingPathComponent(".build/debug/Totono")
+            process.executableURL = products.appendingPathComponent("Totono")
             process.arguments = [command, folder.path]
             process.standardOutput = output; process.standardError = FileHandle.nullDevice
             try process.run(); let data = output.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()

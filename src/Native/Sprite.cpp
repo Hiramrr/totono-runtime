@@ -514,18 +514,26 @@ SQInteger createMovie(HSQUIRRELVM vm) {
     if (SQ_FAILED(sq_getstring(vm,2,&path)) || strlen(path) != (size_t)sq_getsize(vm,2)) throw std::runtime_error("Invalid movie path");
     auto loop = number(vm,3);
     if (loop != floor(loop) || loop < -2147483648.0 || loop > 2147483647.0) throw std::runtime_error("Invalid movie loop flag");
-    auto bytes = tn_load_resource(vm,path);
+    // Same rules as GamePath.normalize: backslashes are separators and no segment may be empty, "." or "..".
+    std::string normalized(path); for (auto &c : normalized) if (c == '\\') c = '/';
+    bool safe = !normalized.empty() && normalized[0] != '/' && normalized.find(':') == std::string::npos;
+    for (size_t start = 0; safe && start <= normalized.size();) {
+        auto end = normalized.find('/', start); if (end == std::string::npos) end = normalized.size();
+        auto part = normalized.substr(start, end - start); if (part.empty() || part == "." || part == "..") safe = false;
+        start = end + 1;
+    }
+    if (!safe) throw std::runtime_error(std::string("Invalid virtual path: ") + path);
     auto &st = sprite(vm);
     if (st.image) { CGImageRelease(st.image); st.image = nullptr; }
     if (st.movie) { tn_movie_close(st.movie); st.movie = nullptr; }
     st.width = 0; st.height = 0; st.movieLoop = loop != 0;
     // The game's WMV3/VC-1 streams are played from the host's converted copies, named after the resource.
     // Without one (no converter installed) the movie has no picture and completes at once, so scenes still advance.
-    std::string name(path); auto slash = name.find_last_of("/\\"); if (slash != std::string::npos) name = name.substr(slash + 1);
+    std::string name = normalized.substr(normalized.find_last_of('/') == std::string::npos ? 0 : normalized.find_last_of('/') + 1);
     auto dot = name.find_last_of('.'); if (dot != std::string::npos) name = name.substr(0, dot);
     for (auto &c : name) c = (char)tolower((unsigned char)c);
     const auto &root = tn_movie_root(vm);
-    if (!root.empty() && !name.empty() && name.find("..") == std::string::npos) {
+    if (!root.empty() && !name.empty()) {
         double w = 0, h = 0, seconds = 0;
         st.movie = tn_movie_open((root + "/" + name + ".mp4").c_str(), (root + "/" + name + ".m4a").c_str(), &w, &h, &seconds);
         if (st.movie) {
@@ -533,6 +541,9 @@ SQInteger createMovie(HSQUIRRELVM vm) {
             if (auto frame = tn_movie_advance(st.movie, 0)) st.image = frame;
         }
     }
+    // The original WMV is only needed to convert it; an iPad that received just the converted Movies folder has no dx.npk.
+    // Without a converted copy the resource must still exist, so a wrong path keeps failing loudly.
+    if (!st.movie) (void)tn_load_resource(vm,path);
     sq_pushinteger(vm,0); return 1;
 }
 SQInteger moviePlay(HSQUIRRELVM vm) {
@@ -1095,6 +1106,9 @@ void drawSpriteBody(HSQUIRRELVM vm, CGContextRef context, Sprite &s, MaskCache &
         if (level <= 0) return;
         // Without a rule image the wipe is a plain fade.
         if (level < 1 && s.wipeRule.empty()) alpha *= level;
+        // Core Graphics still rasterises a layer drawn at alpha 0, so skip it outright. Copy blending would clear what
+        // lies below, and masks, render targets and trail sources keep the full path.
+        if (alpha <= 0 && !coverage && !s.mask && !s.target && s.trailMax == 0 && s.trails.empty() && s.blend != kCGBlendModeCopy) return;
         CGContextSaveGState(context);
         if(!coverage&&!s.mask&&!s.maskName.empty()) {
             size_t canvasWidth=CGBitmapContextGetWidth(context),canvasHeight=CGBitmapContextGetHeight(context);

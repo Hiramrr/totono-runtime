@@ -20,6 +20,8 @@
 #include <array>
 #include <cmath>
 #include <algorithm>
+#include <cerrno>
+#include <unistd.h>
 
 SQInteger tn_gamepad_state(HSQUIRRELVM vm);
 int tn_screen_width(HSQUIRRELVM vm);
@@ -28,6 +30,7 @@ SQInteger tn_button_state(HSQUIRRELVM vm);
 SQRESULT tn_register_scene(HSQUIRRELVM vm);
 void tn_register_file(HSQUIRRELVM vm);
 void tn_cancel_pending_save(HSQUIRRELVM vm);
+int tn_open_save_write(HSQUIRRELVM vm, const char *path);
 std::string tn_graph_probe(HSQUIRRELVM vm);
 int tn_graph_save_file(HSQUIRRELVM vm);
 int tn_graph_load_file(HSQUIRRELVM vm);
@@ -49,7 +52,7 @@ CGImageRef tn_render_texts(HSQUIRRELVM vm, CGImageRef background, int width, int
 void tn_update_sound_group(HSQUIRRELVM vm, const char *group, double volume);
 void tn_update_sound_type(HSQUIRRELVM vm, int type, double volume);
 struct VolumeFade { double value; double from; double target; double duration; double elapsed; int tempo; };
-struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump; std::string saveError; std::vector<void *> cameras; TNEffects sceneEffects; bool sceneEffectsEnabled;double sceneEffectTimeScale;bool visualFileCallbacks;
+struct Context { std::string message; TNLoadScript loader; void *user; std::set<std::string> active; int width; int height; std::string saveRoot; std::string windowTitle; TNLoadScript resourceLoader; std::map<std::string, std::string> fontFiles; std::vector<void *> sprites; std::vector<void *> texts; std::array<uint8_t,256> keys; double mouseX; double mouseY; std::vector<void *> sounds; std::map<std::string,double> groupVolumes; std::map<int,double> typeVolumes; std::map<std::string,VolumeFade> groupFades; std::map<int,VolumeFade> typeFades; double frameSpeed; std::vector<void *> apps; std::string dump; std::string saveError; bool closing; std::vector<void *> cameras; TNEffects sceneEffects; bool sceneEffectsEnabled;double sceneEffectTimeScale;bool visualFileCallbacks;
     // Mware snapshot reference registry: creation-order sequence assigned by
     // CalcInstanceCreateOrder in game code, consumed by the snapshot walker
     // to emit stable per-instance order words (the trailing u32 of each INRE
@@ -865,6 +868,9 @@ static SQInteger serializeRootTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 4) return sq_throwerror(vm, "SerializeRootTable expects a file, a recreate callback and a reset callback");
     try {
         tn_graph_save_file(vm);
+        // The graph is complete: errors caught inside the save callbacks no longer
+        // mark the pending file as interrupted (see File::~File).
+        sq_reseterror(vm);
         sq_pushinteger(vm, 0); return 1;
     } catch (const std::exception &error) {
         tn_cancel_pending_save(vm);
@@ -875,13 +881,33 @@ static SQInteger serializeRootTable(HSQUIRRELVM vm) {
 void tn_record_save_failure(void *owner, const char *reason) {
     if (owner) static_cast<Context *>(owner)->saveError = reason;
 }
+// A save reached disk: earlier failures no longer describe the current state.
+void tn_record_save_success(void *owner) {
+    if (owner) static_cast<Context *>(owner)->saveError.clear();
+}
+bool tn_session_closing(void *owner) { return owner && static_cast<Context *>(owner)->closing; }
+// Diagnostics for a failed load, kept inside the save folder and opened without following symlinks.
+static void writeLoadError(HSQUIRRELVM vm, const char *reason) {
+    auto &context = *static_cast<Context *>(sq_getforeignptr(vm));
+    if (context.saveRoot.empty()) return;
+    int fd = -1;
+    try { fd = tn_open_save_write(vm, (context.saveRoot + "/load-error.txt").c_str()); } catch (...) { return; }
+    std::string text = std::string(reason) + "\n--- script trace ---\n" + context.message;
+    for (size_t written = 0; written < text.size();) {
+        auto n = ::write(fd, text.data() + written, text.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += size_t(n);
+    }
+    ::close(fd);
+}
 static SQInteger deserializeRootTable(HSQUIRRELVM vm) {
     if (sq_gettop(vm) != 5) return sq_throwerror(vm, "DeserializeRootTable expects a file, recreate, reset and error callbacks");
     try {
         tn_graph_load_file(vm);
         sq_pushinteger(vm, 0); return 1; // LoadVMState only resumes the game on 0, like SerializeRootTable's success value
     } catch (const std::exception &error) {
-        if (auto *out = fopen((static_cast<Context *>(sq_getforeignptr(vm))->saveRoot + "/../load-error.txt").c_str(), "w")) { fputs(error.what(), out); fputs("\n--- script trace ---\n", out); fputs(static_cast<Context *>(sq_getforeignptr(vm))->message.c_str(), out); fclose(out); }
+        writeLoadError(vm, error.what());
         return sq_throwerror(vm, error.what());
     }
 }
@@ -1227,7 +1253,8 @@ static void sessionError(TNSession *session, char *error, size_t capacity) {
     if (capacity) { strncpy(error, message.c_str(), capacity - 1); error[capacity - 1] = 0; }
 }
 void tn_session_close(TNSession *session) {
-    if (session) { sq_close(session->vm); delete session; }
+    // Pending encoded writes released during teardown are discarded, not committed.
+    if (session) { session->context.closing = true; sq_close(session->vm); delete session; }
 }
 TNSession *tn_session_open(const uint8_t *data, size_t size, int width, int height, TNLoadScript loader, void *user, char *error, size_t capacity) {
     auto *session = new TNSession;

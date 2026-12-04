@@ -11,11 +11,17 @@
 #include <sys/stat.h>
 #include <cstdlib>
 #include <cstdio>
+#include <new>
+#include "../../third_party/squirrel2/squirrel/sqvm.h"
 
 const std::string &tn_save_root(HSQUIRRELVM vm);
 std::vector<uint8_t> tn_load_resource(HSQUIRRELVM vm, const char *path);
 void tn_record_save_failure(void *owner, const char *reason);
+void tn_record_save_success(void *owner);
+bool tn_session_closing(void *owner);
 namespace {
+// Largest MWCF file the reader accepts and the writer may produce.
+const size_t saveLimit = 64 * 1024 * 1024;
 char fileTag;
 struct File {
     std::string name;
@@ -23,8 +29,14 @@ struct File {
     // Buffered payload for encoded (MWCF) writable handles. Plain writable
     // handles stream through descriptor; encoded ones flush on close or
     // destruction because the game drops handles via Delete() without
-    // calling close().
+    // calling close() (CCommand.Delete -> CNutFile.destructor nulls m_File).
+    // The destructor only commits when nothing went wrong while the handle
+    // was open: see File::~File.
     std::vector<unsigned char> pending;
+    // Weak reference to the thread that opened an encoded write. Its last
+    // error is reset at open, so a non-null error at destruction means a
+    // script error was raised (caught or not) while the save was half written.
+    SQObjectPtr *writer = nullptr;
     std::string root;
     std::string savePath;
     size_t position = 0;
@@ -105,8 +117,8 @@ void validateSaveTarget(const std::string &root, const std::string &path) {
         throw std::runtime_error("Unsafe save path");
     struct stat info;
     if (fstatat(directory.value, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 64 * 1024 * 1024)
-            throw std::runtime_error("Save must be a regular file of at most 64 MiB");
+        // The old contents are replaced, not read, so their size does not matter.
+        if (!S_ISREG(info.st_mode)) throw std::runtime_error("Save must be a regular file");
     } else if (errno != ENOENT) throw std::runtime_error("Cannot inspect save path");
 }
 void makeDirectory(const std::string &root, const std::string &path) {
@@ -203,6 +215,8 @@ std::vector<unsigned char> encodeSave(const std::vector<unsigned char> &decoded)
         out.insert(out.end(), packed.begin(), packed.begin() + n);
         off += chunk;
     }
+    // Incompressible payloads grow slightly; keep every file we write readable by openFile.
+    if (out.size() > saveLimit) throw std::runtime_error("Encoded save exceeds 64 MiB");
     return out;
 }
 void writeAll(int fd, const unsigned char *p, size_t count) {
@@ -244,11 +258,35 @@ void flushEncoded(File &file) {
         throw;
     }
     file.flushed = true;
+    tn_record_save_success(file.owner);
+}
+void trackWriter(File &file, HSQUIRRELVM vm) {
+    delete file.writer; file.writer = nullptr;
+    sq_reseterror(vm);
+    file.writer = new SQObjectPtr(static_cast<SQVM *>(vm)->GetWeakRef(OT_THREAD));
+}
+bool writerRaised(const File &file) {
+    if (!file.writer) return false;
+    const SQObject &thread = _weakref(*file.writer)->_obj;
+    return type(thread) == OT_THREAD && type(_thread(thread)->_lasterror) != OT_NULL;
 }
 File::~File() {
-    // Best effort: the game drops handles via Delete() without close().
-    try { flushEncoded(*this); }
-    catch (const std::exception &error) { tn_record_save_failure(owner, error.what()); }
+    // The game drops handles via Delete() without close(), so a dropped handle
+    // still commits, unless the save is known to be incomplete: the session is
+    // being torn down (restart, other game folder, uncaught error), the
+    // snapshot failed, or a script error was raised since open.
+    bool closing = tn_session_closing(owner);
+    if (opened && writable && encoded && !flushed && !cancelled) {
+        if (closing) tn_record_save_failure(owner, "Save discarded: the session ended before the save file was closed");
+        else if (writerRaised(*this)) tn_record_save_failure(owner, "Save discarded: a script error interrupted the save");
+        else {
+            try { flushEncoded(*this); }
+            catch (const std::exception &error) { tn_record_save_failure(owner, error.what()); }
+        }
+    }
+    // While the VM is being closed its objects are already being finalized: leak the
+    // small weak-reference holder instead of releasing into a dying VM.
+    if (!closing) delete writer;
     if (activeEncodedFile == this) activeEncodedFile = nullptr;
     for (auto it = files.begin(); it != files.end(); ++it) if (*it == this) { files.erase(it); break; }
     if (descriptor >= 0) ::close(descriptor);
@@ -278,6 +316,7 @@ SQInteger openFile(HSQUIRRELVM vm) {
         file.opened = true; file.writable = true;
         file.encoded = true; file.flushed = false; file.cancelled = false;
         file.owner = sq_getforeignptr(vm);
+        trackWriter(file, vm);
         activeEncodedFile = &file;
         sq_pushinteger(vm, 0); return 1;
     }
@@ -313,6 +352,7 @@ SQInteger closeFile(HSQUIRRELVM vm) {
         catch (const std::exception &error) { tn_record_save_failure(file.owner, error.what()); throw; }
     }
     if (activeEncodedFile == &file) activeEncodedFile = nullptr;
+    delete file.writer; file.writer = nullptr;
     if (file.descriptor >= 0) { if (::close(file.descriptor)) throw std::runtime_error("Save close failed"); file.descriptor = -1; }
     file.bytes.clear(); file.pending.clear(); file.position = 0; file.opened = false; file.writable = false;
     file.encoded = false; file.flushed = true; file.cancelled = false; file.owner = nullptr;
@@ -441,6 +481,20 @@ SQInteger deleteSaveFile(HSQUIRRELVM vm) {
 }
 } // namespace
 void *tn_file_typetag() { return &fileTag; }
+uint8_t *tn_mwcf_encode(const uint8_t *data, size_t size, size_t *out_size, char *error, size_t capacity) {
+    if ((!data && size) || !out_size) return nullptr;
+    try {
+        auto out = encodeSave(std::vector<unsigned char>(data, data + size));
+        auto *bytes = static_cast<uint8_t *>(malloc(out.size()));
+        if (!bytes) throw std::runtime_error("Out of memory");
+        memcpy(bytes, out.data(), out.size());
+        *out_size = out.size();
+        return bytes;
+    } catch (const std::exception &e) {
+        if (capacity) { strncpy(error, e.what(), capacity - 1); error[capacity - 1] = 0; }
+        return nullptr;
+    }
+}
 static File &snapshotFile(HSQUIRRELVM vm, const char *name, bool writing) {
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         File &file = **it;

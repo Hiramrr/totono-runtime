@@ -11,6 +11,8 @@ int tn_zstd(const uint8_t *data, size_t size, uint8_t *out, size_t out_size);
 size_t tn_zstd_compress_bound(size_t size);
 size_t tn_zstd_compress(const uint8_t *data, size_t size, uint8_t *out, size_t out_size);
 uint8_t *tn_mwcf_decode(const uint8_t *data, size_t size, size_t *out_size, char *error, size_t capacity);
+// Same encoder SQFile uses for encoded writes; NULL with a message when the result would not be readable.
+uint8_t *tn_mwcf_encode(const uint8_t *data, size_t size, size_t *out_size, char *error, size_t capacity);
 char *tn_snapshot_summary(const uint8_t *data, size_t size, char *error, size_t capacity);
 char *tn_snapshot_tail_summary(const uint8_t *data, size_t size, char *error, size_t capacity);
 char *tn_frames_summary(const uint8_t *data, size_t size, char *error, size_t capacity);

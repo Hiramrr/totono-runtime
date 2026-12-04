@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Core
+import ImageIO
 
 func json(_ value: Any) throws {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed])
@@ -11,7 +12,7 @@ func cli(_ args: [String]) throws -> Bool {
     let args = args.filter { $0 != "--allow-transformed-webp" }
     guard let command = args.first, !["--game", "--debug"].contains(command) else { return false }
     if command == "--help" {
-        print("Totono native research runtime\ninspect GAME [--json]\nmovies GAME\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--dump-scene GAME STEPS\n--game GAME [--debug]\nNo arguments: use the app's parent folder, or show the folder picker if the NPK files are elsewhere. This build is not yet playable."); return true
+        print("Totono native runtime for YOU and ME and HER\ninspect GAME [--json]\nmovies GAME\nlist GAME [FILTER]\nverify GAME [FILTER]\nread GAME VIRTUAL_PATH\ndisassemble GAME VIRTUAL_PATH\nscripts GAME\n--validate-game GAME\n--probe-script GAME [VIRTUAL_PATH]\n--boot GAME\n--boot-steps GAME COUNT\n--dump-scene GAME STEPS\n--game GAME [--debug]\nNo arguments: use the app's parent folder, or show the folder picker if the NPK files are elsewhere."); return true
     }
     guard args.count >= 2 else { throw PortError("Missing game folder. See --help.") }
     let game = try GameFiles(root: URL(fileURLWithPath: args[1], isDirectory: true), allowTransformedWebP: allowTransformedWebP)
@@ -19,17 +20,31 @@ func cli(_ args: [String]) throws -> Bool {
     case "inspect", "--validate-game":
         var validation = "valid"
         do { try game.validate() } catch { validation = String(describing: error) }
-        let result: [String: Any] = ["game": "Totono Mware candidate", "validation": validation, "validationScope": "archive indexes, boot resources and category presence; not full payload integrity or playability", "archives": game.archives.map { ["name": $0.url.lastPathComponent, "profile": $0.profile, "entries": $0.entries.count, "indexSHA256": $0.indexDigest] as [String: Any] }, "uniqueResources": game.files.count, "patchOverrides": game.overrides, "formats": game.counts, "runtimePlayable": false]
+        let scope = "archive indexes, boot resources and category presence; not full payload integrity or playability"
+        let result: [String: Any] = ["game": "Totono Mware candidate", "validation": validation, "validationScope": scope, "archives": game.archives.map { ["name": $0.url.lastPathComponent, "profile": $0.profile, "entries": $0.entries.count, "indexSHA256": $0.indexDigest] as [String: Any] }, "uniqueResources": game.files.count, "patchOverrides": game.overrides, "formats": game.counts, "runtimePlayable": true]
         if args.contains("--json") { try json(result) } else {
             print("Game detected: Totono / Mware NPK3 candidate\nArchives: \(game.archives.count)\nUnique resources: \(game.files.count)\nPatch overrides: \(game.overrides)")
             for (ext, count) in game.counts.sorted(by: { $0.key < $1.key }) { print("\(ext.isEmpty ? "no extension" : ext): \(count)") }
-            print("Index and boot-resource checks: \(validation)\nPlayability: not yet implemented")
+            print("Index and boot-resource checks: \(validation)\nInspection scope: \(scope)\nRuntime supports playing YOU and ME and HER.")
         }
         if validation != "valid" { throw PortError(validation) }
         if command == "--validate-game" {
-            if let background = game.files.keys.sorted().first(where: { $0.hasPrefix("media/cg/bg/") && $0.hasSuffix(".png") }) { _ = try game.read(background) }
-            try NutScript(game.read("media/script/main.nut")).probe(execute: true, files: game)
-            throw PortError("Game assets read, but scene, audio, video and save compatibility are not implemented")
+            guard let background = game.files.keys.sorted().first(where: {
+                $0.hasPrefix("media/cg/bg/") && ($0.hasSuffix(".png") || $0.hasSuffix(".jpg"))
+            }) else { throw PortError("No background image found in media/cg/bg/") }
+            let bytes = try game.read(background)
+            guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                  CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) != nil,
+                  CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+                throw PortError("Could not decode background image: \(background)")
+            }
+            let manager = FileManager.default
+            let saveRoot = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try manager.createDirectory(at: saveRoot, withIntermediateDirectories: false)
+            defer { try? manager.removeItem(at: saveRoot) }
+            let session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game, saveRoot: saveRoot)
+            _ = try session.step()
+            if !args.contains("--json") { print("Background image and boot script loaded successfully.") }
         }
     case "list":
         let filter = args.count > 2 ? args[2].lowercased() : ""

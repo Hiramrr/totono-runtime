@@ -6,9 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var window: NSWindow!
     let picture = GameImageView()
     let status = NSTextView(frame: NSRect(x: 0, y: 0, width: 992, height: 120))
+    private let saveWarning = NSTextField(wrappingLabelWithString: "")
     let debugPanel = NSStackView()
     var resourceWarning = ""
-    var shownSaveError = ""
+    private var shownSaveError = ""
+    private var lastFrame: (image: CGImage, bytes: CFData?)?
     var game: GameFiles?
     var session: ScriptSession?
     var stepCount = 0
@@ -60,7 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let row = NSStackView(views: [choose, probe, resume, run]); row.spacing = 12
         transformed.target = self; transformed.action = #selector(reloadGraphics)
         transformed.state = UserDefaults.standard.bool(forKey: Self.transformedKey) ? .on : .off
-        debugPanel.setViews([statusScroll, transformed, row], in: .leading)
+        saveWarning.font = .systemFont(ofSize: 13)
+        saveWarning.isHidden = true
+        debugPanel.setViews([saveWarning, statusScroll, transformed, row], in: .leading)
+        saveWarning.widthAnchor.constraint(lessThanOrEqualTo: debugPanel.widthAnchor, constant: -32).isActive = true
         debugPanel.orientation = .vertical; debugPanel.alignment = .leading; debugPanel.spacing = 10
         debugPanel.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
         debugPanel.isHidden = !arguments.contains("--debug")
@@ -88,17 +93,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     func buildMenu() {
         let menu = NSMenu()
-        func submenu(_ title: String, _ items: [NSMenuItem]) {
-            let item = NSMenuItem(); item.submenu = NSMenu(title: title)
-            items.forEach { item.submenu?.addItem($0) }
+        @discardableResult
+        func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
+            let submenu = NSMenu(title: title)
+            let item = NSMenuItem(); item.submenu = submenu
+            items.forEach { submenu.addItem($0) }
             menu.addItem(item)
+            return submenu
         }
         func item(_ title: String, _ action: Selector, _ key: String, _ modifiers: NSEvent.ModifierFlags = .command, target: AnyObject? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.keyEquivalentModifierMask = modifiers; item.target = target ?? self
             return item
         }
-        submenu("Totono", [item("Salir de Totono", #selector(NSApplication.terminate(_:)), "q", target: NSApp)])
+        submenu("Totono", [
+            item("Acerca de YOU and ME and HER", #selector(showAbout), ""),
+            .separator(),
+            item("Ocultar", #selector(NSApplication.hide(_:)), "h", target: NSApp),
+            item("Ocultar otras", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], target: NSApp),
+            item("Mostrar todo", #selector(NSApplication.unhideAllApplications(_:)), "", target: NSApp),
+            .separator(),
+            item("Salir", #selector(NSApplication.terminate(_:)), "q", target: NSApp)
+        ])
         submenu("Juego", [
             item("Abrir carpeta del juego…", #selector(selectGame), "o"),
             item("Reiniciar", #selector(restart), "r"),
@@ -109,7 +125,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let fullScreen = item("Pantalla completa", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
         fullScreen.target = nil // ponytail: the key window handles it through the responder chain.
         submenu("Ver", [item("Panel de diagnóstico", #selector(toggleDebug), "d"), fullScreen])
+        let windowItems = [
+            item("Minimizar", #selector(NSWindow.performMiniaturize(_:)), "m"),
+            item("Zoom", #selector(NSWindow.performZoom(_:)), ""),
+            item("Cerrar", #selector(NSWindow.performClose(_:)), "w")
+        ]
+        windowItems.forEach { $0.target = nil }
+        let windowsMenu = submenu("Ventana", windowItems)
         NSApp.mainMenu = menu
+        NSApp.windowsMenu = windowsMenu
+    }
+    @objc func showAbout() {
+        let files = Bundle.main.urls(forResourcesWithExtension: "txt", subdirectory: "Licenses") ?? []
+        let licenses = files.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { url -> String? in
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return url.deletingPathExtension().lastPathComponent + "\n" + text
+        }
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [.applicationName: "YOU and ME and HER"]
+        if !licenses.isEmpty {
+            options[.credits] = NSAttributedString(string: licenses.joined(separator: "\n\n"))
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
     }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
@@ -144,7 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func load(_ url: URL) {
         stopRunning()
         session = nil; stepCount = 0; resume.isEnabled = false
-        resourceWarning = ""; shownSaveError = ""
+        resourceWarning = ""
+        updateSaveError("")
+        lastFrame = nil
         do {
             let files = try GameFiles(root: url, allowTransformedWebP: transformed.state == .on); try files.validate(); game = files
             UserDefaults.standard.set(url.path, forKey: Self.gameFolderKey)
@@ -157,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     guard let image = NSImage(data: try files.read(path)) else { throw PortError("Formato de imagen no reconocido") }
                     picture.image = image; loaded = true
                     picture.setAccessibilityLabel("Vista previa de " + path)
-                    status.string = "Vista previa de \(path).\nScript inicial cargado. La partida y los diálogos aún no funcionan."
+                    status.string = "Vista previa de \(path).\nScript inicial cargado. Inicio del juego en curso."
                     break
                 } catch {
                     failed.append(path)
@@ -222,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     func windowDidEnterFullScreen(_ notification: Notification) { syncFullScreen(true) }
     func windowDidExitFullScreen(_ notification: Notification) { syncFullScreen(false) }
+    func windowDidResignKey(_ notification: Notification) { picture.releaseKeys() }
     /// Full screen can also change from the Ver menu or the green button; the configuration screen reads it back.
     func syncFullScreen(_ full: Bool) {
         if display.fullScreen != full { display.fullScreen = full; storeDisplay(); session?.setDisplayConfig(display) }
@@ -236,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let game else { return }
         stopRunning()
         session = nil; stepCount = 0; resume.isEnabled = false
+        updateSaveError("")
         do {
             let session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
             self.session = session
@@ -253,9 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if !session.windowTitle.isEmpty { window.title = session.windowTitle }
             do {
                 let size = try game?.screenSize() ?? (1024, 576)
-                let frame = try session.render(width: size.0, height: size.1)
-                picture.image = NSImage(cgImage: frame, size: NSSize(width: Int(size.0), height: Int(size.1)))
-                picture.setAccessibilityLabel("Sprites del script, ejecución de diagnóstico")
+                present(try session.render(width: size.0, height: size.1))
             } catch {
                 stopRunning(); resume.isEnabled = false
                 status.string += "\nRender: \(error)"; showDebug()
@@ -280,11 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if state == .finished && session.rebootRequested { DispatchQueue.main.async { [weak self] in self?.restart() }; return }
             if state == .finished { stopRunning() }
             resume.isEnabled = state == .suspended
-            status.string = resourceWarning + "Paso \(stepCount), \(session.spriteCount) sprites.\n" + (state == .suspended ? (frameTimer == nil ? "Script suspendido. Reanuda un paso o pulsa Ejecutar." : "Ejecutando scripts. Clic o Enter para avanzar cuando el juego lo permita.") : "Script terminado. La compatibilidad del juego sigue en desarrollo.")
-            if !session.saveError.isEmpty {
-                status.string += "\nNo se guardó la partida: \(session.saveError)"
-                if session.saveError != shownSaveError { shownSaveError = session.saveError; showDebug() }
-            }
+            status.string = resourceWarning + "Paso \(stepCount), \(session.spriteCount) sprites.\n" + (state == .suspended ? (frameTimer == nil ? "Script suspendido. Reanuda un paso o pulsa Ejecutar." : "Ejecutando scripts. Clic o Enter para avanzar cuando el juego lo permita.") : "Script terminado.")
+            updateSaveError(session.saveError)
         } catch {
             stopRunning()
             resume.isEnabled = false
@@ -295,6 +330,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if arguments.contains("--debug") { FileHandle.standardError.write(Data("\(error)\n".utf8)) }
         }
+    }
+    private func updateSaveError(_ error: String) {
+        guard error != shownSaveError else { return }
+        shownSaveError = error
+        saveWarning.isHidden = error.isEmpty
+        if !error.isEmpty {
+            saveWarning.stringValue = "No se guardó la partida: \(error)"
+            showDebug()
+        }
+    }
+    private func present(_ frame: CGImage) {
+        guard frame !== lastFrame?.image else { return }
+        let bytes = frame.dataProvider?.data
+        if let lastFrame, frame.width == lastFrame.image.width, frame.height == lastFrame.image.height,
+           frame.bytesPerRow == lastFrame.image.bytesPerRow, frame.bitmapInfo == lastFrame.image.bitmapInfo,
+           frame.bitsPerComponent == lastFrame.image.bitsPerComponent, frame.bitsPerPixel == lastFrame.image.bitsPerPixel,
+           frame.colorSpace == lastFrame.image.colorSpace,
+           let bytes, let previousBytes = lastFrame.bytes, CFDataGetLength(bytes) == CFDataGetLength(previousBytes),
+           let current = CFDataGetBytePtr(bytes), let previous = CFDataGetBytePtr(previousBytes),
+           memcmp(current, previous, CFDataGetLength(bytes)) == 0 { return }
+        lastFrame = (frame, bytes)
+        picture.image = NSImage(cgImage: frame, size: NSSize(width: frame.width, height: frame.height))
+        picture.setAccessibilityLabel("Pantalla del juego")
     }
     func stopRunning() {
         frameTimer?.invalidate(); frameTimer = nil; run.title = "Ejecutar"
@@ -328,6 +386,7 @@ final class GameImageView: NSImageView {
     var onMove: ((Double, Double) -> Void)?
     var onWheel: ((Int32) -> Void)?
     private var wheelTravel: CGFloat = 0
+    private var pressedKeys: [UInt16: Int32] = [:]
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
     var stretch = false { didSet { imageScaling = stretch ? .scaleAxesIndependently : .scaleProportionallyUpOrDown } }
@@ -370,6 +429,7 @@ final class GameImageView: NSImageView {
         if notches != 0 { wheelTravel -= notches * 40; onWheel?(Int32(notches)) }
     }
     private func gameKey(_ event: NSEvent) -> Int32? {
+        guard !event.modifierFlags.contains(.command), !event.isARepeat else { return nil }
         // ponytail: game expects DirectInput scan codes (ESC=1, RETURN=28, SPACE=57...), not ASCII.
         let special: [UInt16: Int32] = [36: 28, 48: 15, 49: 57, 51: 14, 53: 1, 123: 203, 124: 205, 125: 208, 126: 200, 122: 59, 120: 60, 99: 61, 118: 62, 96: 63, 97: 64, 98: 65, 100: 66, 101: 67, 109: 68, 103: 87, 111: 88]
         if let code = special[event.keyCode] { return code }
@@ -378,9 +438,24 @@ final class GameImageView: NSImageView {
         let direct: [UInt8: Int32] = [48: 11, 49: 2, 50: 3, 51: 4, 52: 5, 53: 6, 54: 7, 55: 8, 56: 9, 57: 10, 65: 30, 66: 48, 67: 46, 68: 32, 69: 18, 70: 33, 71: 34, 72: 35, 73: 23, 74: 36, 75: 37, 76: 38, 77: 50, 78: 49, 79: 24, 80: 25, 81: 16, 82: 19, 83: 31, 84: 20, 85: 22, 86: 47, 87: 17, 88: 45, 89: 21, 90: 44, 45: 12, 61: 13, 91: 26, 93: 27, 59: 39, 39: 40, 96: 41, 92: 43, 44: 51, 46: 52, 47: 53]
         return direct[byte]
     }
-    override func keyDown(with event: NSEvent) { if let code = gameKey(event) { onKey?(code, true) } }
-    override func keyUp(with event: NSEvent) { if let code = gameKey(event) { onKey?(code, false) } }
+    override func keyDown(with event: NSEvent) {
+        guard let code = gameKey(event) else { return }
+        pressedKeys[event.keyCode] = code
+        onKey?(code, true)
+    }
+    override func keyUp(with event: NSEvent) {
+        guard !event.modifierFlags.contains(.command), !event.isARepeat,
+              let code = pressedKeys.removeValue(forKey: event.keyCode) else { return }
+        onKey?(code, false)
+    }
+    func releaseKeys() {
+        for code in pressedKeys.values { onKey?(code, false) }
+        pressedKeys.removeAll()
+        for code: Int32 in [42, 29, 56] { onKey?(code, false) }
+    }
     override func flagsChanged(with event: NSEvent) {
+        // A key pressed before Command can come up while the shortcut is active.
+        if event.modifierFlags.contains(.command) { releaseKeys(); return }
         onKey?(42, event.modifierFlags.contains(.shift)); onKey?(29, event.modifierFlags.contains(.control)); onKey?(56, event.modifierFlags.contains(.option))
     }
 }

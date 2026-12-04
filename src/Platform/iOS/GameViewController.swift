@@ -11,6 +11,10 @@ final class GameViewController: UIViewController {
     let screen = GameView()
     let message = UILabel()
     let toolbar = GameToolbar()
+    private let saveBanner = UIStackView()
+    private let saveMessage = UILabel()
+    private var shownSaveError = ""
+    private var saveBannerTimer: Timer?
     var game: GameFiles?
     var session: ScriptSession?
     var link: CADisplayLink?
@@ -40,10 +44,28 @@ final class GameViewController: UIViewController {
         message.font = .systemFont(ofSize: 17)
         message.translatesAutoresizingMaskIntoConstraints = false
         screen.addSubview(message)
+        saveMessage.numberOfLines = 0
+        saveMessage.textColor = .white
+        saveMessage.font = .preferredFont(forTextStyle: .subheadline)
+        saveMessage.adjustsFontForContentSizeCategory = true
+        saveBanner.addArrangedSubview(saveMessage)
+        saveBanner.isLayoutMarginsRelativeArrangement = true
+        saveBanner.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        saveBanner.backgroundColor = UIColor.black.withAlphaComponent(0.85)
+        saveBanner.layer.cornerRadius = 4
+        saveBanner.isUserInteractionEnabled = false
+        saveBanner.isHidden = true
+        saveBanner.translatesAutoresizingMaskIntoConstraints = false
+        screen.addSubview(saveBanner)
+        let safeArea = screen.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             message.centerXAnchor.constraint(equalTo: screen.centerXAnchor),
             message.centerYAnchor.constraint(equalTo: screen.centerYAnchor),
-            message.widthAnchor.constraint(lessThanOrEqualTo: screen.widthAnchor, multiplier: 0.8)
+            message.widthAnchor.constraint(lessThanOrEqualTo: screen.widthAnchor, multiplier: 0.8),
+            saveBanner.centerXAnchor.constraint(equalTo: safeArea.centerXAnchor),
+            saveBanner.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 12),
+            saveBanner.leadingAnchor.constraint(greaterThanOrEqualTo: safeArea.leadingAnchor, constant: 16),
+            saveBanner.widthAnchor.constraint(lessThanOrEqualToConstant: 480)
         ])
     }
     override func viewDidLoad() {
@@ -76,8 +98,19 @@ final class GameViewController: UIViewController {
 
     func load() {
         stop(); session = nil; game = nil; toolbar.isHidden = true
+        updateSaveError("")
         let root = documents
         let manager = FileManager.default
+        var exclusion = URLResourceValues()
+        exclusion.isExcludedFromBackup = true
+        let assets = (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey])) ?? []
+        for var asset in assets {
+            let values = try? asset.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            if (values?.isRegularFile == true && asset.pathExtension.lowercased() == "npk") ||
+                (values?.isDirectory == true && ["patch", "Movies"].contains(asset.lastPathComponent)) {
+                try? asset.setResourceValues(exclusion)
+            }
+        }
         guard manager.fileExists(atPath: root.appendingPathComponent("script.npk").path),
               manager.fileExists(atPath: root.appendingPathComponent("cg-001.npk").path) else {
             show("Copia los archivos .npk del juego (script.npk, cg-001.npk, voice.npk, sound.npk, font.npk, system.npk y la carpeta patch) a la carpeta de esta app en Archivos o en el Finder del Mac, y vuelve a abrirla.\n\nToca la pantalla para volver a buscarlos.")
@@ -99,6 +132,7 @@ final class GameViewController: UIViewController {
         guard let game else { return }
         let session = try ScriptSession(script: NutScript(game.read("media/script/main.nut")), files: game)
         self.session = session
+        updateSaveError("")
         display = .init(fullScreen: true, fixedAspect: UserDefaults.standard.bool(forKey: Self.fixedAspectKey), width: 0, height: 0)
         session.setDisplayConfig(display); displayRevision = session.displayConfig.revision
         screen.stretch = !display.fixedAspect
@@ -139,12 +173,13 @@ final class GameViewController: UIViewController {
                 DispatchQueue.main.async { [weak self] in do { try self?.boot() } catch { self?.fail(error) } }
                 return
             }
-            screen.frameImage = try session.render(width: canvas.0, height: canvas.1)
-            if !session.saveError.isEmpty { show("No se guardó la partida: \(session.saveError)", transient: true) }
+            screen.present(try session.render(width: canvas.0, height: canvas.1))
+            updateSaveError(session.saveError)
         } catch { fail(error) }
     }
     func fail(_ error: Error) {
         stop(); toolbar.isHidden = true
+        updateSaveError("")
         show(String(describing: error) + "\n\nToca la pantalla para reintentar.")
         if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let dir = support.appendingPathComponent("Totono", isDirectory: true)
@@ -153,10 +188,22 @@ final class GameViewController: UIViewController {
         }
         screen.onTapWithoutGame = { [weak self] in self?.load() }
     }
-    func show(_ text: String, transient: Bool = false) {
+    func show(_ text: String) {
         message.text = text; message.isHidden = false
-        message.backgroundColor = transient ? UIColor.black.withAlphaComponent(0.7) : .clear
-        if transient { DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.message.isHidden = true } }
+    }
+    private func updateSaveError(_ error: String) {
+        guard error != shownSaveError else { return }
+        shownSaveError = error
+        saveBannerTimer?.invalidate()
+        saveBannerTimer = nil
+        saveBanner.isHidden = error.isEmpty
+        guard !error.isEmpty else { return }
+        let text = "No se guardó la partida: \(error)"
+        saveMessage.text = text
+        UIAccessibility.post(notification: .announcement, argument: text)
+        saveBannerTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak saveBanner] _ in
+            saveBanner?.isHidden = true
+        }
     }
 
     // Hardware keyboards (Magic Keyboard, Smart Keyboard) report HID usages; the game expects DirectInput scan codes.
@@ -203,7 +250,21 @@ final class GameView: UIView {
         guard !stretch, canvas.width > 0, canvas.height > 0 else { return bounds }
         return AVMakeRect(aspectRatio: canvas, insideRect: bounds)
     }
-    var frameImage: CGImage? { didSet { layer.contents = frameImage } }
+    private var lastFrame: (image: CGImage, bytes: CFData?)?
+
+    func present(_ frame: CGImage) {
+        guard frame !== lastFrame?.image else { return }
+        let bytes = frame.dataProvider?.data
+        if let lastFrame, frame.width == lastFrame.image.width, frame.height == lastFrame.image.height,
+           frame.bytesPerRow == lastFrame.image.bytesPerRow, frame.bitmapInfo == lastFrame.image.bitmapInfo,
+           frame.bitsPerComponent == lastFrame.image.bitsPerComponent, frame.bitsPerPixel == lastFrame.image.bitsPerPixel,
+           frame.colorSpace == lastFrame.image.colorSpace,
+           let bytes, let previousBytes = lastFrame.bytes, CFDataGetLength(bytes) == CFDataGetLength(previousBytes),
+           let current = CFDataGetBytePtr(bytes), let previous = CFDataGetBytePtr(previousBytes),
+           memcmp(current, previous, CFDataGetLength(bytes)) == 0 { return }
+        lastFrame = (frame, bytes)
+        layer.contents = frame
+    }
 
     private enum Gesture { case idle, pending(UITouch, CGPoint), pressing, pointer(Int32), twoFinger(last: CGFloat, start: CGFloat, scrolled: Bool) }
     private var gesture = Gesture.idle

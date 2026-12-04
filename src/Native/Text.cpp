@@ -555,6 +555,8 @@ CGImageRef textBitmap(HSQUIRRELVM vm,Text &value,int width,int height) {
 }
 void drawText(HSQUIRRELVM vm,CGContextRef context,Text &v,int width,int height){
     if(v.erased||v.value.empty()||!v.face||v.wipe.value[0]<=0)return;
+    // An invisible text costs a full rasterisation in Core Graphics; skip it unless trails or Copy blending need the pass.
+    if(v.alpha<=0&&v.trailMax==0&&v.trails.empty()&&v.blend!=0)return;
     auto image=textBitmap(vm,v,width,height);double w=CGImageGetWidth(image),h=CGImageGetHeight(image),alpha=v.alpha;
     CGContextSaveGState(context);
     if(!v.mask.empty())if(auto mask=tn_mask_coverage(vm,v.mask.c_str(),width,height)){CGContextClipToMask(context,CGRectMake(0,0,width,height),mask);CGImageRelease(mask);}

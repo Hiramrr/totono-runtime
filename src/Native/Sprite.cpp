@@ -1095,6 +1095,9 @@ void drawSpriteBody(HSQUIRRELVM vm, CGContextRef context, Sprite &s, MaskCache &
         if (level <= 0) return;
         // Without a rule image the wipe is a plain fade.
         if (level < 1 && s.wipeRule.empty()) alpha *= level;
+        // Core Graphics still rasterises a layer drawn at alpha 0, so skip it outright. Copy blending would clear what
+        // lies below, and masks, render targets and trail sources keep the full path.
+        if (alpha <= 0 && !coverage && !s.mask && !s.target && s.trailMax == 0 && s.trails.empty() && s.blend != kCGBlendModeCopy) return;
         CGContextSaveGState(context);
         if(!coverage&&!s.mask&&!s.maskName.empty()) {
             size_t canvasWidth=CGBitmapContextGetWidth(context),canvasHeight=CGBitmapContextGetHeight(context);

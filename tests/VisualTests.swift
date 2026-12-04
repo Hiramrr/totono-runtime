@@ -279,6 +279,27 @@ final class VisualTests: XCTestCase {
             XCTAssertFalse((0..<48).contains { y in (0..<32).contains { x in clear[(y*96+x)*4+3] > 0 } })
         }
     }
+    func testTransparentLayersLeaveTheFrameAloneAndFadeBackIn() throws {
+        let background = "local b=SQSprite(\"b\");b.createColor(64,48,0.25,0.5,0.75);"
+        let layers = [
+            "local s=SQSprite(\"s\");s.createColor(24,16,1,0,0);s.move(8,8,0,0);",
+            font + "local s=SQText(\"s\");s.setFont(\"body\");s.setField(64,48,0);s.create(\"AB\");",
+            // Additive blending would still lighten the frame if a zero-alpha layer were drawn wrongly.
+            "local s=SQSprite(\"s\");s.createColor(24,16,1,1,1);s.setBlendMode(2);",
+        ]
+        for layer in layers {
+            let plain = try session(background + "suspend();")
+            XCTAssertEqual(try plain.step(elapsed: 0), .suspended)
+            let expected = try bytes(plain.render(width: 64, height: 48))
+            let s = try session(background + layer + "s.fade(0,0,0);suspend();s.fade(1,1000,0);suspend();suspend();")
+            XCTAssertEqual(try s.step(elapsed: 0), .suspended)
+            XCTAssertEqual(try bytes(s.render(width: 64, height: 48)), expected, layer)
+            XCTAssertEqual(try s.step(elapsed: 0), .suspended)
+            XCTAssertEqual(try bytes(s.render(width: 64, height: 48)), expected, "a fade that has not started yet stays invisible")
+            XCTAssertEqual(try s.step(elapsed: 1), .suspended)
+            XCTAssertNotEqual(try bytes(s.render(width: 64, height: 48)), expected, "faded back in: \(layer)")
+        }
+    }
     func testBlendModesUseTheSourceAndDestinationColours() throws {
         for pair in [(3,64), (8,255), (10,64), (14,191), (15,191), (16,255)] {
             let s = try session("local b=SQSprite(\"b\");b.createColor(4,4,0.75,0.75,0.75);local s=SQSprite(\"s\");s.createColor(4,4,0.5,0.5,0.5);s.setBlendMode(\(pair.0));suspend();")

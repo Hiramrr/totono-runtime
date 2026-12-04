@@ -1,6 +1,7 @@
 import XCTest
 import CoreGraphics
 import ImageIO
+import AVFoundation
 @testable import Core
 
 final class VisualTests: XCTestCase {
@@ -299,6 +300,50 @@ final class VisualTests: XCTestCase {
             XCTAssertEqual(try s.step(elapsed: 1), .suspended)
             XCTAssertNotEqual(try bytes(s.render(width: 64, height: 48)), expected, "faded back in: \(layer)")
         }
+    }
+    /// A short solid-colour H.264 clip, the shape of a movie converted on a Mac and copied to an iPad.
+    private func writeMovie(to url: URL, width: Int = 32, height: Int = 16, frames: Int = 6) throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting()); writer.startSession(atSourceTime: .zero)
+        for frame in 0..<frames {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.01) }
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, try XCTUnwrap(adaptor.pixelBufferPool), &buffer), kCVReturnSuccess)
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(CVPixelBufferGetBaseAddress(pixels), 200, CVPixelBufferGetBytesPerRow(pixels) * height)
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            XCTAssertTrue(adaptor.append(pixels, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        let done = expectation(description: "movie written")
+        writer.finishWriting { done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(writer.status, .completed, String(describing: writer.error))
+    }
+    func testConvertedMovieOpensWithoutTheOriginalArchive() throws {
+        // Only setting.ini: the archive that held the WMV is absent, as on an iPad given just the Movies folder.
+        let root = try fixture(), movies = root.appendingPathComponent("Movies"); defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: movies, withIntermediateDirectories: true)
+        try writeMovie(to: movies.appendingPathComponent("opening.mp4"))
+        let files = try GameFiles(root: root)
+        let s = try ScriptSession(script: NutScript(Data("""
+        local m = SQSprite("movie");
+        m.createMovie("Media\\\\DX\\\\Opening.WMV", 0);
+        m.getSize();
+        if (SQMATH_RET_1 != 32 || SQMATH_RET_2 != 16) throw "movie size " + SQMATH_RET_1 + "x" + SQMATH_RET_2;
+        if (m.getDurationTime() <= 0) throw "movie duration";
+        local missing = false;
+        try { m.createMovie("media/dx/absent.wmv", 0); } catch (e) { missing = true; }
+        if (!missing) throw "a movie with neither a converted copy nor an original was accepted";
+        local unsafe = false;
+        try { SQSprite("x").createMovie("media/../opening.wmv", 0); } catch (e) { unsafe = true; }
+        if (!unsafe) throw "unsafe movie path accepted";
+        """.utf8)), files: files, movieRoot: movies)
+        XCTAssertEqual(try s.step(elapsed: 0), .finished)
     }
     func testBlendModesUseTheSourceAndDestinationColours() throws {
         for pair in [(3,64), (8,255), (10,64), (14,191), (15,191), (16,255)] {

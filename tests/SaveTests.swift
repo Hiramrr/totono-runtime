@@ -396,4 +396,167 @@ final class SaveTests: XCTestCase {
                            Int(tail["INRE"]!)!, "\(slot) tail census adds up")
         }
     }
+
+    // MARK: Save integrity: a half-written encoded save must never replace a good one.
+    private func saveFolder() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+    private func run(_ source: String, in root: URL) throws -> ScriptSession {
+        let session = try ScriptSession(script: NutScript(Data(source.utf8)), saveRoot: root)
+        XCTAssertEqual(try session.step(), .finished)
+        return session
+    }
+    func testCaughtScriptErrorDuringSaveKeepsPreviousFile() throws {
+        let root = try saveFolder()
+        let original = Data("previous good save".utf8)
+        try original.write(to: root.appendingPathComponent("frames.npf"))
+        // SaveVMState's shape: write, fail inside try, then drop the handle (Delete) without close().
+        let session = try run("""
+        local root = GetSavePathRoot();
+        try {
+            local f = SQFile("frames");
+            if (f.open(root + "/frames.npf", 1, 1) != 0) throw "open";
+            f.writeInteger(1);
+            throw "script error halfway through the save";
+        } catch(e) {}
+        collectgarbage();
+        """, in: root)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("frames.npf")), original)
+        XCTAssertTrue(session.saveError.contains("interrupted"), session.saveError)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".totono-") })
+    }
+    func testUncaughtScriptErrorDuringSaveKeepsPreviousFile() throws {
+        let root = try saveFolder()
+        let original = Data("previous good save".utf8)
+        try original.write(to: root.appendingPathComponent("frames.npf"))
+        do {
+            let session = try ScriptSession(script: NutScript(Data("""
+            local f = SQFile("frames");
+            if (f.open(GetSavePathRoot() + "/frames.npf", 1, 1) != 0) throw "open";
+            f.writeInteger(1);
+            throw "uncaught";
+            """.utf8)), saveRoot: root)
+            XCTAssertThrowsError(try session.step())
+        }
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("frames.npf")), original)
+    }
+    func testClosingSessionDiscardsPendingSave() throws {
+        let root = try saveFolder()
+        let original = Data("previous good save".utf8)
+        try original.write(to: root.appendingPathComponent("frames.npf"))
+        // Restarting or switching game folders destroys the session while a handle is still open.
+        do {
+            let session = try ScriptSession(script: NutScript(Data("""
+            ::pending <- SQFile("frames");
+            if (::pending.open(GetSavePathRoot() + "/frames.npf", 1, 1) != 0) throw "open";
+            ::pending.writeInteger(1);
+            suspend();
+            """.utf8)), saveRoot: root)
+            XCTAssertEqual(try session.step(), .suspended)
+        }
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("frames.npf")), original)
+    }
+    func testDroppedHandlesStillCommitCompleteSaves() throws {
+        let root = try saveFolder()
+        // The game never calls close(): a clean write must still reach disk when the handle is released,
+        // even if an earlier error was caught before the file was opened or inside the snapshot callbacks.
+        _ = try run("""
+        local root = GetSavePathRoot();
+        try { throw "unrelated earlier error"; } catch(e) {}
+        local f = SQFile("val");
+        if (f.open(root + "/val.npf", 1, 1) != 0 || f.writeString("NPFS") != 0) throw "val";
+        f = null;
+        class Box { value = 3; }
+        ::box <- Box();
+        local g = SQFile("frames");
+        if (g.open(root + "/frames.npf", 1, 1) != 0) throw "frames";
+        g.writeInteger(7);
+        local recreate = function(o) : (g) { try { throw "probe"; } catch(e) {} g.writeString("Box"); };
+        if (SerializeRootTable("frames", recreate, function(o) : (g) { g.writeInteger(o.value); }) != 0) throw "snapshot";
+        g = null;
+        collectgarbage();
+        """, in: root)
+        for name in ["val.npf", "frames.npf"] {
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name)).prefix(5), Data("MWCF\0".utf8), name)
+        }
+    }
+    func testSaveErrorClearsAfterSuccessfulSave() throws {
+        let root = try saveFolder()
+        let session = try run("""
+        local root = GetSavePathRoot(), f = SQFile("frames");
+        f.open(root + "/a.npf", 1, 1);
+        try { SerializeRootTable("other", function(a) {}, function(a) {}); } catch(e) {}
+        f.close();
+        local g = SQFile("frames");
+        if (g.open(root + "/b.npf", 1, 1) != 0) throw "open";
+        if (SerializeRootTable("frames", function(a) {}, function(a) {}) != 0) throw "save";
+        g.close();
+        """, in: root)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("b.npf").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("a.npf").path))
+        XCTAssertEqual(session.saveError, "", "stale error after a successful save")
+    }
+    func testEncodedSaveLimitMatchesReaderLimit() throws {
+        func encode(_ bytes: [UInt8]) -> (Data?, String) {
+            var size = 0, error = [CChar](repeating: 0, count: 256)
+            guard let out = tn_mwcf_encode(bytes, bytes.count, &size, &error, error.count) else { return (nil, String(cString: error)) }
+            defer { tn_free(out) }
+            return (Data(bytes: out, count: size), "")
+        }
+        var noise = [UInt8](repeating: 0, count: 64 << 20)
+        arc4random_buf(&noise, noise.count)
+        // 64 MiB of noise grows past the reader's 64 MiB file limit, so the writer must refuse it.
+        let tooBig = encode(noise)
+        XCTAssertNil(tooBig.0); XCTAssertTrue(tooBig.1.contains("64 MiB"), tooBig.1)
+        // Whatever the writer does accept, the reader opens.
+        let root = try saveFolder()
+        for payload in [Array(noise.prefix(1 << 20)), [UInt8](repeating: 65, count: 64 << 20)] {
+            let encoded = try XCTUnwrap(encode(payload).0)
+            XCTAssertLessThanOrEqual(encoded.count, 64 << 20)
+            try encoded.write(to: root.appendingPathComponent("limit.npf"))
+            _ = try run("""
+            local f = SQFile("r");
+            if (f.open(GetSavePathRoot() + "/limit.npf", 0, 1) != 0 || f.getFileSize() != \(payload.count)) throw "reader rejected writer output";
+            f.close();
+            """, in: root)
+        }
+    }
+    func testEncodedSaveOverwritesOversizedExistingFile() throws {
+        let root = try saveFolder()
+        let big = root.appendingPathComponent("frames.npf")
+        FileManager.default.createFile(atPath: big.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: big)
+        try handle.truncate(atOffset: 65 << 20); try handle.close()
+        let session = try run("""
+        local f = SQFile("frames");
+        if (f.open(GetSavePathRoot() + "/frames.npf", 1, 1) != 0 || f.writeString("NPFS") != 0) throw "open";
+        f.close();
+        """, in: root)
+        XCTAssertEqual(session.saveError, "")
+        XCTAssertEqual(try Data(contentsOf: big).prefix(5), Data("MWCF\0".utf8))
+    }
+    func testLoadErrorReportStaysInsideSaveFolder() throws {
+        let parent = try saveFolder()
+        let root = parent.appendingPathComponent("Save")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let failingLoad = """
+        local caught = false;
+        try { DeserializeRootTable("missing", function() {}, function(o) {}, function(o) {}); } catch(e) { caught = true; }
+        if (!caught) throw "load of a missing file succeeded";
+        """
+        _ = try run(failingLoad, in: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.appendingPathComponent("load-error.txt").path))
+        let report = try String(contentsOf: root.appendingPathComponent("load-error.txt"), encoding: .utf8)
+        XCTAssertTrue(report.contains("not open with the expected mode"), report)
+        // A symlink planted in place of the report is not followed.
+        let outside = parent.appendingPathComponent("outside.txt")
+        try Data("untouched".utf8).write(to: outside)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("load-error.txt"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("load-error.txt"), withDestinationURL: outside)
+        _ = try run(failingLoad, in: root)
+        XCTAssertEqual(try Data(contentsOf: outside), Data("untouched".utf8))
+    }
 }

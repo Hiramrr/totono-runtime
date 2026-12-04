@@ -191,10 +191,11 @@ Unique resources: 15158
 Patch overrides: 2131
 ...
 Index and boot-resource checks: valid
-Playability: not yet implemented
+Inspection scope: archive indexes, boot resources and category presence; not full payload integrity or playability
+Runtime supports playing YOU and ME and HER.
 ```
 
-`Playability: not yet implemented` es un texto fijo de la herramienta: `inspect` solo revisa índices y recursos de arranque, no certifica el juego completo. Sin el parche en español verás 7 paquetes y 0 sustituciones.
+`inspect` solo revisa índices y recursos de arranque, no certifica el juego completo. Sin el parche en español verás un paquete menos y 0 sustituciones. Si falta `dx.npk`, la línea de comprobación dice `Missing resource category: media/dx/`.
 
 ### 8. Si algo falla
 
